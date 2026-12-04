@@ -58,6 +58,9 @@ pub mod es {
     pub const PROGRESS_EXTRACTING: &str = "Extrayendo";
     pub const PROGRESS_PREPARING: &str = "Preparando...";
     pub const PROGRESS_CANCELLING: &str = "Cancelando...";
+    pub const PROGRESS_PAUSED: &str = "En pausa";
+    pub const PAUSE: &str = "&Pausar";
+    pub const RESUME: &str = "&Reanudar";
 
     pub const PASSWORD_TITLE: &str = "Contraseña";
     pub const PASSWORD_PROMPT: &str = "está protegido con contraseña. Escríbela para continuar:";

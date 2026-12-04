@@ -206,6 +206,7 @@ pub(crate) fn write(temp: &Path, items: &[Item], opts: &CreateOptions, ctl: &Con
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((exe, block)) = blocks.get(i) else { break };
+                    ctl.pause_point();
                     let halted = || ctl.is_cancelled() || stop.load(Ordering::Relaxed);
                     while i >= written.load(Ordering::Acquire) + ahead && !halted() {
                         std::thread::sleep(std::time::Duration::from_millis(2));

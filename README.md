@@ -52,6 +52,7 @@ For any selection, the context menu also offers *Compress to "name.zip"*, *Compr
 | F2, or a slow second click | Archive view: rename a file or folder |
 | Ctrl+Shift+N | Archive view: new folder in the current folder |
 | Esc | Clear the filter; cancel an extraction in the progress window |
+| Alt+P | In the progress window: *Pause* / *Resume* |
 | Ctrl+O | Open an archive |
 | Ctrl+L, Alt+D | Type a path in the path bar |
 | F5 | Read the folder or archive again |
@@ -132,6 +133,8 @@ RAR support is **extraction only** and always will be: the unRAR license forbids
 | tar.gz, tar.xz, tar.zst, tar.bz2, tar | No password. xz and zstd compress on several threads. |
 
 Levels: *No compression*, *Fast*, *Normal* and *Maximum*. The dialog remembers the last format and level (in `HKCU\Software\Kibotos\Settings`).
+
+The progress window (extracting, creating, changing an archive, SHA-256) shows elapsed and remaining time and has *Pause* and *Cancel*. Pausing stops reading and writing at the next chunk; the bar turns yellow and the paused time is left out of the elapsed time and the speed. With 7z, and with multi-threaded xz and zstd, the threads first finish the block they already hold (on the test PC the CPU was idle after about 15 s). Cancelling also ends a pause, and never leaves a partial file.
 
 The archive is written to `name.kibotos-part` and renamed when complete, so cancelling or an error never leaves a half-written archive. Links and junctions inside the folders are not followed (they are listed as skipped), files that cannot be read are skipped and listed at the end, and an archive created inside one of its own folders does not include itself.
 

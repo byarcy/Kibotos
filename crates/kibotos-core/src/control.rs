@@ -25,11 +25,17 @@ impl Default for Limits {
 }
 
 /// Shared state between a worker running an extraction and the UI thread:
-/// cancellation flag and progress counters. All methods take `&self`.
+/// cancellation and pause flags and progress counters. All methods take
+/// `&self`.
+///
+/// Pausing is cooperative: the worker waits at its next checkpoint (every
+/// data chunk, every file read), so it stops within a fraction of a second.
+/// A cancel also ends a pause.
 #[derive(Debug, Default)]
 pub struct Control {
     pub limits: Limits,
     cancel: AtomicBool,
+    paused: AtomicBool,
     bytes_done: AtomicU64,
     bytes_total: AtomicU64,
     entries_done: AtomicU64,
@@ -63,6 +69,26 @@ impl Control {
         self.cancel.load(Relaxed)
     }
 
+    /// Asks the worker to wait at its next checkpoint.
+    pub fn pause(&self) {
+        self.paused.store(true, Relaxed);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+
+    /// Worker side: blocks while paused (returns at once when cancelled).
+    pub(crate) fn pause_point(&self) {
+        while self.paused.load(Relaxed) && !self.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     pub fn progress(&self) -> Progress {
         Progress {
             bytes_done: self.bytes_done.load(Relaxed),
@@ -73,6 +99,7 @@ impl Control {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        self.pause_point();
         if self.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
     }
 

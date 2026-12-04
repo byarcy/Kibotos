@@ -241,6 +241,7 @@ pub(crate) struct Counted<'a, R> {
 
 impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.ctl.pause_point();
         if self.ctl.is_cancelled() {
             return Err(io::Error::other("cancelled"));
         }

@@ -9,13 +9,13 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kibotos_core::Control;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32, PROGRESS_CLASSW};
+use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32, PBM_SETSTATE, PBST_NORMAL, PBST_PAUSED, PROGRESS_CLASSW};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -25,6 +25,7 @@ use crate::strings::{self, t};
 
 const TIMER: usize = 1;
 const SHOW_AFTER_MS: u128 = 300;
+const ID_PAUSE: i32 = 100;
 
 struct State {
     hwnd: HWND,
@@ -33,9 +34,13 @@ struct State {
     /// Elapsed and remaining time.
     times: HWND,
     button: HWND,
+    pause: HWND,
     font: HFONT,
     ctl: Arc<Control>,
     started: Instant,
+    /// Time spent paused, not counted as elapsed (nor in the speed).
+    paused_total: Duration,
+    paused_at: Option<Instant>,
     shown: bool,
     cancelling: bool,
 }
@@ -60,6 +65,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 tick();
                 LRESULT(0)
             }
+            WM_COMMAND if (wp.0 & 0xFFFF) as i32 == ID_PAUSE => {
+                toggle_pause();
+                LRESULT(0)
+            }
             WM_COMMAND if (wp.0 & 0xFFFF) as i32 == IDCANCEL.0 => {
                 request_cancel();
                 LRESULT(0)
@@ -74,27 +83,63 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 }
 
 fn request_cancel() {
-    let Some((detail, button)) = CURRENT.with(|c| {
+    let Some((detail, button, pause)) = CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         let s = c.as_mut()?;
+        // Cancelling also ends a pause (the worker must reach its next
+        // checkpoint to stop).
         s.ctl.cancel();
         s.cancelling = true;
-        Some((s.detail, s.button))
+        Some((s.detail, s.button, s.pause))
     }) else {
         return;
     };
     unsafe {
         let _ = SetWindowTextW(detail, &HSTRING::from(t::PROGRESS_CANCELLING));
         let _ = EnableWindow(button, false);
+        let _ = EnableWindow(pause, false);
     }
+}
+
+/// "Pausar" / "Reanudar": the worker waits at its next checkpoint (every
+/// data chunk), and the bar turns yellow, as Windows shows a paused copy.
+fn toggle_pause() {
+    let Some((bar, pause, paused)) = CURRENT.with(|c| {
+        let mut c = c.borrow_mut();
+        let s = c.as_mut()?;
+        if s.cancelling {
+            return None;
+        }
+        let paused = !s.ctl.is_paused();
+        if paused {
+            s.ctl.pause();
+            s.paused_at = Some(Instant::now());
+        } else {
+            s.ctl.resume();
+            if let Some(at) = s.paused_at.take() {
+                s.paused_total += at.elapsed();
+            }
+        }
+        Some((s.bar, s.pause, paused))
+    }) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowTextW(pause, &HSTRING::from(if paused { t::RESUME } else { t::PAUSE }));
+        let state = if paused { PBST_PAUSED } else { PBST_NORMAL };
+        SendMessageW(bar, PBM_SETSTATE, Some(WPARAM(state as usize)), None);
+    }
+    tick();
 }
 
 fn tick() {
     let Some((hwnd, bar, detail, times, show, pos, text, time_text)) = CURRENT.with(|c| {
         let mut c = c.borrow_mut();
         let s = c.as_mut()?;
-        let elapsed = s.started.elapsed();
-        let show = !s.shown && elapsed.as_millis() >= SHOW_AFTER_MS;
+        let show = !s.shown && s.started.elapsed().as_millis() >= SHOW_AFTER_MS;
+        // Working time only: pauses are left out.
+        let pausing = s.paused_at.map_or(Duration::ZERO, |at| at.elapsed());
+        let elapsed = s.started.elapsed().saturating_sub(s.paused_total + pausing);
         s.shown |= show;
         let p = s.ctl.progress();
         // Bytes when sizes are known, otherwise entry count.
@@ -114,6 +159,9 @@ fn tick() {
         let rate = p.bytes_done as f64 / elapsed.as_secs_f64().max(0.001);
         let text = if s.cancelling {
             t::PROGRESS_CANCELLING.to_string()
+        } else if s.paused_at.is_some() {
+            let detail = strings::progress_detail(p.entries_done, p.entries_total, p.bytes_done, p.bytes_total, rate);
+            format!("{}  ·  {detail}", t::PROGRESS_PAUSED)
         } else if p.entries_total == 0 {
             t::PROGRESS_PREPARING.to_string()
         } else {
@@ -231,6 +279,7 @@ pub fn open(owner: Option<HWND>, title: &str, heading: &str, ctl: Arc<Control>) 
         let detail = mk(w!("STATIC"), t::PROGRESS_PREPARING, SS_ENDELLIPSIS, s(14), s(68), cw - s(28), s(20), 0);
         let times = mk(w!("STATIC"), "", SS_ENDELLIPSIS, s(14), s(90), cw - s(28), s(20), 0);
         let bw = s(100);
+        let pause = mk(w!("BUTTON"), t::PAUSE, WS_TABSTOP.0, cw - 2 * bw - s(22), s(122), bw, s(28), ID_PAUSE);
         let button = mk(w!("BUTTON"), t::CANCEL, WS_TABSTOP.0, cw - bw - s(14), s(122), bw, s(28), IDCANCEL.0);
         SendMessageW(bar, PBM_SETRANGE32, Some(WPARAM(0)), Some(LPARAM(1000)));
         SetTimer(Some(hwnd), TIMER, 100, None);
@@ -242,11 +291,14 @@ pub fn open(owner: Option<HWND>, title: &str, heading: &str, ctl: Arc<Control>) 
                 detail,
                 times,
                 button,
+                pause,
                 font,
                 ctl,
                 started: Instant::now(),
                 shown: false,
                 cancelling: false,
+                paused_total: Duration::ZERO,
+                paused_at: None,
             })
         });
     }
