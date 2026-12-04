@@ -2,11 +2,11 @@
 
 A fast, lightweight archive manager for Windows, written in Rust.
 
-Status: **v0.4** — opens and extracts many formats, creates ZIP, 7z and tar archives, and changes them: add, delete, rename, new folders, and files edited in their program saved back into the archive. The single .exe installs itself for the current user. The deliverable is `dist\kibotos-v0.4.exe` (see *Build and test*).
+Status: **v0.4.1** — opens and extracts many formats, creates ZIP, 7z and tar archives, and changes them: add, delete, rename, new folders, and files edited in their program saved back into the archive. The single .exe installs itself for the current user. The deliverable is `dist\kibotos-v0.4.1.exe` (see *Build and test*).
 
 ## Install
 
-1. Download `kibotos-v0.4.exe` from the [latest release](https://github.com/byarcy/Kibotos/releases/latest).
+1. Download `kibotos-v0.4.1.exe` from the [latest release](https://github.com/byarcy/Kibotos/releases/latest).
 2. Open it. The .exe is not signed, so Windows may show *Windows protected your PC*: choose *More info › Run anyway*.
 3. Choose *Install*. Kibotós copies itself to `%LOCALAPPDATA%\Programs\Kibotos` (no administrator rights), adds a Start menu shortcut, an entry in *Settings › Apps* (where it is uninstalled) and the Explorer menus. The downloaded file can then be deleted.
 
@@ -201,7 +201,7 @@ Requires Rust stable and the MSVC Build Tools (C++ workload).
 .\package.ps1
 ```
 
-builds the release and writes `dist\kibotos-v<version>.exe` (version from `Cargo.toml`, e.g. `kibotos-v0.4.exe`).
+builds the release and writes `dist\kibotos-v<version>.exe` (version from `Cargo.toml`, e.g. `kibotos-v0.4.1.exe`).
 
 ```bash
 cargo test -p kibotos-core
