@@ -170,7 +170,41 @@ public static class KibotosIcons {
         return Color.FromArgb(Byte(a.R + (b.R - a.R) * t), Byte(a.G + (b.G - a.G) * t), Byte(a.B + (b.B - a.B) * t));
     }
 
+    /// Small sizes (Details and List views): a page filled with the family
+    /// color and a white bold K. The K sits up and to the right, so the
+    /// cloud-sync and shortcut overlays Windows draws in the bottom-left
+    /// corner do not cover it; the color still shows around them. Drawn at
+    /// the final size on pixel centers, so the edges stay crisp.
+    static Bitmap SmallDocIcon(int s, Color band) {
+        var b = new Bitmap(s, s, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(b)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.Clear(Color.Transparent);
+            float x = (float)Math.Round(s * 0.06) + 0.5f, y = 0.5f;
+            float w = s - 2 * x, h = s - 1;
+            float fold = (float)Math.Round(s * 0.30);
+            var page = new GraphicsPath();
+            page.AddLine(x, y, x + w - fold, y);
+            page.AddLine(x + w - fold, y, x + w, y + fold);
+            page.AddLine(x + w, y + fold, x + w, y + h);
+            page.AddLine(x + w, y + h, x, y + h);
+            page.CloseFigure();
+            using (var fill = new SolidBrush(band)) g.FillPath(fill, page);
+            using (var pen = new Pen(Mix(band, Color.Black, 0.35), 1f)) g.DrawPath(pen, page);
+            var corner = new PointF[] { new PointF(x + w - fold, y), new PointF(x + w - fold, y + fold), new PointF(x + w, y + fold) };
+            using (var cb = new SolidBrush(Mix(band, Color.White, 0.55))) g.FillPolygon(cb, corner);
+            using (var pen = new Pen(Mix(band, Color.Black, 0.35), 1f)) g.DrawPolygon(pen, corner);
+            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            using (var font = new Font("Segoe UI", s * 0.56f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var white = new SolidBrush(Color.White))
+                g.DrawString("K", font, white, new RectangleF(x + w * 0.38f, y + fold * 0.55f, w * 0.62f, h * 0.50f), sf);
+        }
+        return b;
+    }
+
     public static Bitmap DocIcon(Bitmap logo, int size, string label, Color band, Color body) {
+        if (size <= 32) return SmallDocIcon(size, band);
         return Render(size, (g, s) => {
             // The page: a portrait sheet with its top right corner folded.
             float h = s * 0.94f, w = s * (size <= 24 ? 0.82f : 0.80f);
