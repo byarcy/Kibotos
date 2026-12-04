@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "kibotos-app"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "kibotos-core",
  "windows",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "kibotos-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bzip2",
  "flate2",
