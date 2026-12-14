@@ -59,6 +59,26 @@ pub mod es {
     pub const PROGRESS_PREPARING: &str = "Preparando...";
     pub const PROGRESS_CANCELLING: &str = "Cancelando...";
     pub const PROGRESS_PAUSED: &str = "En pausa";
+
+    // Safeguards: cancelling, closing and shutting down mid-job
+    pub const CANCEL_EXTRACT_MAIN: &str = "¿Cancelar la extracción?";
+    pub const CANCEL_EXTRACT_TEXT: &str = "Lo que ya se extrajo se conserva por ahora: después podrás borrarlo.";
+    pub const CANCEL_CREATE_MAIN: &str = "¿Cancelar la compresión?";
+    pub const CANCEL_CREATE_TEXT: &str = "El archivo comprimido a medio crear se borra; tus archivos no se tocan.";
+    pub const CANCEL_UPDATE_MAIN: &str = "¿Cancelar los cambios?";
+    pub const CANCEL_UPDATE_TEXT: &str = "El archivo comprimido queda como estaba.";
+    pub const CANCEL_OTHER_MAIN: &str = "¿Cancelar?";
+    pub const CANCEL_YES: &str = "Sí, &cancelar";
+    pub const KEEP_WORKING: &str = "&Seguir trabajando";
+    pub const CLOSE_BUSY_TITLE: &str = "Kibotós está trabajando";
+    pub const CLOSE_BUSY_TEXT: &str = "Si cierras ahora, la extracción se cancela y quedan archivos a medias (podrás borrarlos).";
+    pub const CLOSE_WHEN_DONE: &str = "Cerrar al &terminar";
+    pub const CANCEL_AND_CLOSE: &str = "&Cancelar y cerrar";
+    pub const UNDO_TITLE: &str = "Extracción cancelada";
+    pub const UNDO_DELETE: &str = "&Borrar lo extraído";
+    pub const UNDO_KEEP: &str = "&Conservar";
+    pub const UNDO_DONE: &str = "Extracción cancelada; se borró lo extraído.";
+    pub const SHUTDOWN_REASON: &str = "Kibotós está trabajando con un archivo comprimido. Espera a que termine o cancélalo para no dejar archivos a medias.";
     pub const PAUSE: &str = "&Pausar";
     pub const RESUME: &str = "&Reanudar";
 
@@ -515,6 +535,23 @@ pub fn edited_text(archive: &str) -> String {
 /// Status line after a change: "Comprimido actualizado en 0,4 s".
 pub fn updated(secs: f64) -> String {
     format!("Comprimido actualizado en {} s", format!("{secs:.1}").replace('.', ","))
+}
+
+/// "Se está extrayendo «x.zip»." for the close question.
+pub fn close_busy_main(archive: &str) -> String {
+    format!("Se está extrayendo «{archive}».")
+}
+
+pub fn undo_main(files: usize) -> String {
+    if files == 1 { "Se extrajo 1 archivo antes de cancelar".into() } else { format!("Se extrajeron {} archivos antes de cancelar", number(files as u64)) }
+}
+
+pub fn undo_text(dest: &str) -> String {
+    format!("Están en «{dest}». Puedes borrarlos: solo se borra lo que creó esta extracción; los archivos que ya estaban no se tocan.")
+}
+
+pub fn undo_failed(n: usize) -> String {
+    format!("No se pudieron borrar {} archivos (quizá están abiertos en otro programa).", number(n as u64))
 }
 
 pub fn error_message(e: &Error) -> String {

@@ -16,6 +16,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32, PBM_SETSTATE, PBST_NORMAL, PBST_PAUSED, PROGRESS_CLASSW};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -27,6 +28,19 @@ const TIMER: usize = 1;
 const SHOW_AFTER_MS: u128 = 300;
 const ID_PAUSE: i32 = 100;
 
+/// What the window is showing, for the question asked before cancelling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Files are being written to a folder: cancelling leaves them there.
+    Extract,
+    /// A new archive: cancelling deletes the unfinished one.
+    Create,
+    /// Changing an archive: cancelling leaves the original as it was.
+    Update,
+    /// Nothing is left behind (hashing, opening a file, a check).
+    Other,
+}
+
 struct State {
     hwnd: HWND,
     bar: HWND,
@@ -37,6 +51,8 @@ struct State {
     pause: HWND,
     font: HFONT,
     ctl: Arc<Control>,
+    kind: Kind,
+    title: String,
     started: Instant,
     /// Time spent paused, not counted as elapsed (nor in the speed).
     paused_total: Duration,
@@ -69,17 +85,69 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 toggle_pause();
                 LRESULT(0)
             }
+            // Cancelar, Esc and the close button all ask first.
             WM_COMMAND if (wp.0 & 0xFFFF) as i32 == IDCANCEL.0 => {
-                request_cancel();
+                confirm_cancel();
                 LRESULT(0)
             }
             WM_CLOSE => {
-                request_cancel();
+                confirm_cancel();
+                LRESULT(0)
+            }
+            // Windows is shutting down or signing out: say why it should
+            // wait. If the user forces it anyway, stop cleanly (the worker
+            // removes the file it was writing) before the process ends.
+            WM_QUERYENDSESSION => {
+                let busy = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|s| !s.cancelling));
+                if busy {
+                    let _ = ShutdownBlockReasonCreate(hwnd, &HSTRING::from(t::SHUTDOWN_REASON));
+                    return LRESULT(0);
+                }
+                LRESULT(1)
+            }
+            WM_ENDSESSION if wp.0 != 0 => {
+                if let Some(ctl) = CURRENT.with(|c| c.borrow().as_ref().map(|s| s.ctl.clone())) {
+                    ctl.cancel();
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// Asks before cancelling. The work is paused while the question is open,
+/// so nothing more is written while the user decides; "Seguir trabajando"
+/// (the default, also Esc) resumes it as it was.
+fn confirm_cancel() {
+    let Some((hwnd, ctl, kind, title, was_paused)) = CURRENT.with(|c| {
+        let c = c.borrow();
+        let s = c.as_ref().filter(|s| !s.cancelling)?;
+        Some((s.hwnd, s.ctl.clone(), s.kind, s.title.clone(), s.ctl.is_paused()))
+    }) else {
+        return;
+    };
+    ctl.pause();
+    let (main, text) = match kind {
+        Kind::Extract => (t::CANCEL_EXTRACT_MAIN, t::CANCEL_EXTRACT_TEXT),
+        Kind::Create => (t::CANCEL_CREATE_MAIN, t::CANCEL_CREATE_TEXT),
+        Kind::Update => (t::CANCEL_UPDATE_MAIN, t::CANCEL_UPDATE_TEXT),
+        Kind::Other => (t::CANCEL_OTHER_MAIN, ""),
+    };
+    const YES: i32 = 100;
+    let choice = crate::dialogs::choose(hwnd, &title, main, text, &[(IDCANCEL.0, t::KEEP_WORKING), (YES, t::CANCEL_YES)]);
+    if choice == YES {
+        request_cancel();
+    } else if !was_paused {
+        ctl.resume();
+    }
+}
+
+/// Asks, from the main window, to cancel what this window shows (as its
+/// Cancelar button would).
+pub fn ask_cancel() {
+    confirm_cancel();
 }
 
 fn request_cancel() {
@@ -198,7 +266,7 @@ pub fn show_now() -> Option<HWND> {
 
 /// Creates the (initially hidden) progress window. With no owner it is a
 /// normal top-level window with a taskbar button (context-menu modes).
-pub fn open(owner: Option<HWND>, title: &str, heading: &str, ctl: Arc<Control>) {
+pub fn open(owner: Option<HWND>, kind: Kind, title: &str, heading: &str, ctl: Arc<Control>) {
     close();
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -294,6 +362,8 @@ pub fn open(owner: Option<HWND>, title: &str, heading: &str, ctl: Arc<Control>) 
                 pause,
                 font,
                 ctl,
+                kind,
+                title: title.to_owned(),
                 started: Instant::now(),
                 shown: false,
                 cancelling: false,
@@ -309,6 +379,7 @@ pub fn close() {
     if let Some(s) = CURRENT.with(|c| c.borrow_mut().take()) {
         unsafe {
             let _ = KillTimer(Some(s.hwnd), TIMER);
+            let _ = ShutdownBlockReasonDestroy(s.hwnd);
             let _ = DestroyWindow(s.hwnd);
             let _ = DeleteObject(HGDIOBJ(s.font.0));
         }

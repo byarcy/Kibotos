@@ -305,7 +305,7 @@ fn extract_one(target: HWND, mode: Mode, archive: &Path) -> i32 {
         let ctl = Arc::new(Control::new());
         let title = format!("{} {name}", t::PROGRESS_EXTRACTING);
         let heading = format!("{name}  →  {}", dest.shown().display());
-        progress::open(None, &title, &heading, ctl.clone());
+        progress::open(None, progress::Kind::Extract, &title, &heading, ctl.clone());
         job::spawn(target, job, ctl);
         let done = wait_for_done();
         progress::close();
@@ -316,7 +316,11 @@ fn extract_one(target: HWND, mode: Mode, archive: &Path) -> i32 {
                 dialogs::show_blocked(HWND::default(), &report);
                 return OK;
             }
-            Err(Error::Cancelled) => return CANCELLED,
+            Err(Error::Cancelled) => {
+                job::offer_undo(HWND::default(), done.partial.as_ref(), &done.dest);
+                crate::drag::shell_refresh(&done.dest);
+                return CANCELLED;
+            }
             Err(e @ (Error::PasswordRequired | Error::WrongPassword)) => {
                 let wrong = matches!(e, Error::WrongPassword) || password.is_some();
                 match dialogs::ask_password(HWND::default(), &name, wrong) {

@@ -477,7 +477,7 @@ pub fn run(owner: Option<HWND>, inputs: &[PathBuf], req: &Request) -> Outcome {
     let title = format!("{} {name}", t::PROGRESS_COMPRESSING);
     let heading = format!("{}  →  {name}", base_name(inputs));
     let (inputs, req2) = (inputs.to_vec(), req.clone());
-    let (result, took) = crate::task::run(owner, &title, &heading, move |ctl| kibotos_core::create(&req2.output, &inputs, &req2.options, ctl));
+    let (result, took) = crate::task::run(owner, crate::progress::Kind::Create, &title, &heading, move |ctl| kibotos_core::create(&req2.output, &inputs, &req2.options, ctl));
     match result {
         Ok(report) => Outcome::Done(report, took),
         Err(Error::Cancelled) => Outcome::Cancelled,

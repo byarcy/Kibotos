@@ -13,17 +13,25 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::progress;
 
+thread_local!(static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Whether a task is running (the main window is disabled meanwhile).
+pub fn busy() -> bool {
+    BUSY.with(|b| b.get())
+}
+
 /// Runs `work` on a worker thread. The progress window appears after
 /// 300 ms; `owner` is disabled meanwhile. Returns the result and how long
 /// the work took. If the app is asked to quit meanwhile, the work is
 /// cancelled and the quit is passed on afterwards.
-pub fn run<T, F>(owner: Option<HWND>, title: &str, heading: &str, work: F) -> (kibotos_core::Result<T>, Duration)
+pub fn run<T, F>(owner: Option<HWND>, kind: progress::Kind, title: &str, heading: &str, work: F) -> (kibotos_core::Result<T>, Duration)
 where
     T: Send + 'static,
     F: FnOnce(&Control) -> kibotos_core::Result<T> + Send + 'static,
 {
     let ctl = Arc::new(Control::new());
-    progress::open(owner, title, heading, ctl.clone());
+    progress::open(owner, kind, title, heading, ctl.clone());
+    BUSY.with(|b| b.set(true));
     let (tx, rx) = mpsc::channel();
     let ctl2 = ctl.clone();
     let tid = unsafe { GetCurrentThreadId() };
@@ -75,6 +83,7 @@ where
         }
     }
     progress::close();
+    BUSY.with(|b| b.set(false));
     if !focus.is_invalid() && unsafe { IsWindow(Some(focus)) }.as_bool() {
         unsafe {
             let _ = SetFocus(Some(focus));

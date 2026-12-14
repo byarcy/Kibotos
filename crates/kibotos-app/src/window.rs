@@ -204,6 +204,10 @@ struct App {
     /// program), and its result.
     blocking: bool,
     blocking_done: Option<ExtractDone>,
+    /// Name of the archive being extracted (for the close question).
+    job_name: String,
+    /// "Cerrar al terminar" was chosen while extracting.
+    close_when_done: bool,
     /// After an archive was changed: what to select once it is open again.
     after_load: Option<edit::AfterLoad>,
     /// Status text to show once the changed archive is open again.
@@ -2121,17 +2125,49 @@ fn shell_open(hwnd: HWND, file: &Path, with: bool) {
 /// Before closing: files edited after being opened from the archive would
 /// be lost with the temporary folder, so offer to keep copies.
 fn confirm_close(hwnd: HWND) -> bool {
-    // Never exit in the middle of a file: cancel, and close when the worker
-    // reports back (it removes the partial file first).
-    let running = with_app(|a| {
-        let job = a.job.clone();
-        if let Some(ctl) = &job {
-            ctl.cancel();
-            a.close_pending = true;
+    // A change, compression or hash runs with this window disabled: its
+    // progress window asks whether to cancel it.
+    if crate::task::busy() {
+        progress::ask_cancel();
+        return false;
+    }
+    // Never exit in the middle of an extraction without asking. The work
+    // is paused while the question is open.
+    if let Some(ctl) = with_app(|a| a.job.clone()) {
+        if with_app(|a| a.close_pending || a.close_when_done) {
+            return false; // already decided
         }
-        job.is_some()
-    });
-    if running {
+        let was_paused = ctl.is_paused();
+        ctl.pause();
+        let name = with_app(|a| a.job_name.clone());
+        const WHEN_DONE: i32 = 100;
+        const CANCEL_CLOSE: i32 = 101;
+        let choice = dialogs::choose(
+            hwnd,
+            t::CLOSE_BUSY_TITLE,
+            &strings::close_busy_main(&name),
+            t::CLOSE_BUSY_TEXT,
+            &[(IDCANCEL.0, t::KEEP_WORKING), (WHEN_DONE, t::CLOSE_WHEN_DONE), (CANCEL_CLOSE, t::CANCEL_AND_CLOSE)],
+        );
+        match choice {
+            CANCEL_CLOSE => {
+                // Close once the worker has stopped (it removes the file it
+                // was writing) and the user has answered about the rest.
+                ctl.cancel();
+                with_app(|a| a.close_pending = true);
+            }
+            WHEN_DONE => {
+                with_app(|a| a.close_when_done = true);
+                if !was_paused {
+                    ctl.resume();
+                }
+            }
+            _ => {
+                if !was_paused {
+                    ctl.resume();
+                }
+            }
+        }
         return false;
     }
     let mut modified = temp::modified();
@@ -2192,7 +2228,11 @@ fn confirm_close(hwnd: HWND) -> bool {
 
 fn start_extract(hwnd: HWND, job: ExtractJob) {
     let ctl = Arc::new(Control::new());
-    with_app(|a| a.job = Some(ctl.clone()));
+    let job_name = file_name(&job.archive);
+    with_app(|a| {
+        a.job = Some(ctl.clone());
+        a.job_name = job_name;
+    });
     let name = match &job.open_after {
         Some(target) => file_name(target),
         None => file_name(&job.archive),
@@ -2200,7 +2240,11 @@ fn start_extract(hwnd: HWND, job: ExtractJob) {
     let verb = if job.open_after.is_some() { t::PROGRESS_OPENING } else { t::PROGRESS_EXTRACTING };
     let title = format!("{verb} {name}");
     let heading = format!("{name}  →  {}", job.dest.shown().display());
-    progress::open(Some(hwnd), &title, &heading, ctl.clone());
+    // Opening a file or dragging it out extracts to the session's temporary
+    // folder: nothing of the user's is left behind if that is cancelled.
+    let temporary = job.open_after.is_some() || with_app(|a| a.blocking);
+    let kind = if temporary { progress::Kind::Other } else { progress::Kind::Extract };
+    progress::open(Some(hwnd), kind, &title, &heading, ctl.clone());
     set_status(verb, "");
     if job.open_after.is_none() && !with_app(|a| a.blocking) {
         with_app(|a| a.shell_dir = Some(job.dest.shown().to_path_buf()));
@@ -2225,7 +2269,7 @@ unsafe fn on_extracted(hwnd: HWND, lp: LPARAM) {
         with_app(|a| a.blocking_done = Some(done));
         return;
     }
-    let ExtractDone { mut job, dest, result, secs } = done;
+    let ExtractDone { mut job, dest, result, partial, secs } = done;
     // Start the next queued archive once this one is fully handled.
     struct Next(HWND);
     impl Drop for Next {
@@ -2236,7 +2280,10 @@ unsafe fn on_extracted(hwnd: HWND, lp: LPARAM) {
             match with_app(|a| a.queue.pop_front()) {
                 Some(j) => start_extract(self.0, j),
                 None => {
-                    if with_app(|a| a.fs.is_some()) {
+                    // "Cerrar al terminar": everything is done.
+                    if with_app(|a| std::mem::take(&mut a.close_when_done)) {
+                        let _ = unsafe { PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    } else if with_app(|a| a.fs.is_some()) {
                         reload(self.0);
                     }
                 }
@@ -2246,6 +2293,10 @@ unsafe fn on_extracted(hwnd: HWND, lp: LPARAM) {
     let _next = Next(hwnd);
     timing::mark("extract", &format!("{} in {secs:.2} s", dest.display()));
     if with_app(|a| std::mem::take(&mut a.close_pending)) {
+        // "Cancelar y cerrar": offer to remove what was extracted, then go.
+        if matches!(result, Err(Error::Cancelled)) && job.open_after.is_none() {
+            job::offer_undo(hwnd, partial.as_ref(), &dest);
+        }
         let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         return;
     }
@@ -2274,9 +2325,17 @@ unsafe fn on_extracted(hwnd: HWND, lp: LPARAM) {
             dialogs::show_blocked(hwnd, &report);
         }
         Err(Error::Cancelled) => {
-            with_app(|a| a.queue.clear());
+            with_app(|a| {
+                a.queue.clear();
+                a.close_when_done = false;
+            });
             let summary = with_app(|a| a.shown.2.clone());
             set_status(t::EXTRACT_CANCELLED, &summary);
+            // Files opened from the archive go to the temporary folder.
+            if job.open_after.is_none() && job::offer_undo(hwnd, partial.as_ref(), &dest) {
+                set_status(t::UNDO_DONE, &summary);
+                drag::shell_refresh(&dest);
+            }
         }
         Err(e @ (Error::PasswordRequired | Error::WrongPassword)) => {
             let wrong = matches!(e, Error::WrongPassword) || job.password.is_some();

@@ -66,7 +66,53 @@ pub struct ExtractDone {
     /// The folder actually used (resolved from `Dest`).
     pub dest: PathBuf,
     pub result: kibotos_core::Result<ExtractReport>,
+    /// What an extraction that failed or was cancelled had written: the
+    /// files and folders it created, so they can be removed.
+    pub partial: Option<ExtractReport>,
     pub secs: f64,
+}
+
+/// Removes what a cancelled extraction created: its new files, then its
+/// new folders if they are empty (deepest first). Files that existed before
+/// were never listed, so nothing of the user's is touched. Returns how many
+/// files could not be removed.
+pub fn undo(report: &ExtractReport) -> usize {
+    let mut failed = 0;
+    for f in &report.created_files {
+        if f.exists() && std::fs::remove_file(f).is_err() {
+            failed += 1;
+        }
+    }
+    for d in report.created_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(d);
+    }
+    failed
+}
+
+/// After a cancelled extraction: says how many files it left and offers to
+/// remove them (keeping them is the default). Returns whether they were
+/// removed.
+pub fn offer_undo(owner: HWND, partial: Option<&ExtractReport>, dest: &Path) -> bool {
+    use crate::strings::{self, t};
+    let Some(report) = partial.filter(|r| !r.created_files.is_empty() || !r.created_dirs.is_empty()) else { return false };
+    const DELETE: i32 = 100;
+    const KEEP: i32 = 101;
+    let choice = dialogs::choose(
+        owner,
+        t::UNDO_TITLE,
+        &strings::undo_main(report.created_files.len()),
+        &strings::undo_text(&dest.display().to_string()),
+        &[(KEEP, t::UNDO_KEEP), (DELETE, t::UNDO_DELETE)],
+    );
+    if choice != DELETE {
+        return false;
+    }
+    let failed = undo(report);
+    if failed > 0 {
+        let icon = windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
+        dialogs::message(owner, t::UNDO_TITLE, &strings::undo_failed(failed), icon);
+    }
+    true
 }
 
 struct ConflictQuery {
@@ -211,6 +257,7 @@ pub fn spawn(target: HWND, job: ExtractJob, ctl: Arc<Control>) {
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let mut dest = job.dest.shown().to_path_buf();
+        let mut partial = None;
         let result = (|| {
             let opts = OpenOptions { password: job.password.clone() };
             let mut reader = kibotos_core::open(&job.archive, &opts)?;
@@ -243,10 +290,15 @@ pub fn spawn(target: HWND, job: ExtractJob, ctl: Arc<Control>) {
             let mut sink = DiskSink::new(&dest).bases(&job.bases).overwrite(Overwrite::Ask).on_conflict(ask).zone(zone);
             let extracted = reader.extract(ids, &mut sink, &ctl);
             let closed = sink.close();
-            extracted?;
-            closed
+            match extracted {
+                Ok(()) => closed,
+                Err(e) => {
+                    partial = closed.ok();
+                    Err(e)
+                }
+            }
         })();
-        let done = Box::into_raw(Box::new(ExtractDone { job, dest, result, secs: t0.elapsed().as_secs_f64() }));
+        let done = Box::into_raw(Box::new(ExtractDone { job, dest, result, partial, secs: t0.elapsed().as_secs_f64() }));
         unsafe {
             if PostMessageW(Some(HWND(target as _)), WM_APP_EXTRACTED, WPARAM(0), LPARAM(done as isize)).is_err() {
                 drop(Box::from_raw(done));

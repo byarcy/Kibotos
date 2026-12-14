@@ -73,6 +73,12 @@ pub struct ExtractReport {
     pub dirs: u64,
     pub bytes: u64,
     pub skipped: Vec<Skipped>,
+    /// Files that did not exist before and were written (not replaced
+    /// ones), so a cancelled extraction can be undone without touching
+    /// anything that was already there.
+    pub created_files: Vec<PathBuf>,
+    /// Folders this extraction created, parents before children.
+    pub created_dirs: Vec<PathBuf>,
 }
 
 impl ExtractReport {
@@ -91,8 +97,21 @@ const QUEUE: usize = 32;
 
 enum Current {
     None,
-    File(PathBuf, BufWriter<File>),
+    /// A large file: written under a temporary name next to its target,
+    /// renamed when complete.
+    File { target: PathBuf, part: PathBuf, w: BufWriter<File> },
     Memory(PathBuf, Vec<u8>),
+}
+
+/// The temporary name a large file is written under: `name.kibotos-part`.
+/// If the process is killed mid-file (power cut, forced shutdown), what is
+/// left is clearly unfinished instead of a truncated file under its real
+/// name; an existing file being replaced stays intact until the new one is
+/// complete.
+fn part_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".kibotos-part");
+    target.with_file_name(name)
 }
 
 /// Writes entries below a destination folder, after validating each path.
@@ -203,16 +222,18 @@ impl DiskSink {
         if self.created.contains(dir) {
             return Ok(());
         }
-        if self.overwrite != Overwrite::Always {
-            // One check per new folder instead of one per file.
-            for anc in dir.ancestors() {
-                if self.created.contains(anc) || anc.exists() {
-                    break;
-                }
-                self.fresh.insert(anc.to_path_buf());
+        // One check per new folder instead of one per file. New folders are
+        // also what a cancelled extraction can remove.
+        let mut new_dirs = Vec::new();
+        for anc in dir.ancestors() {
+            if self.created.contains(anc) || anc.exists() {
+                break;
             }
+            self.fresh.insert(anc.to_path_buf());
+            new_dirs.push(anc.to_path_buf());
         }
         fs::create_dir_all(dir)?;
+        self.report.created_dirs.extend(new_dirs.into_iter().rev());
         // Cache every ancestor so siblings do not hit the file system again.
         for anc in dir.ancestors() {
             if anc == self.dest || !self.created.insert(anc.to_path_buf()) {
@@ -270,19 +291,24 @@ impl ExtractSink for DiskSink {
                 if let Some(parent) = target.parent() {
                     self.ensure_dir(parent)?;
                 }
-                if !self.may_write(&target, entry)? {
+                let is_new = target.parent().is_some_and(|p| self.fresh.contains(p)) || !target.exists();
+                if !is_new && !self.may_write(&target, entry)? {
                     return self.skip(entry, SkipReason::Exists);
+                }
+                if is_new {
+                    self.report.created_files.push(target.clone());
                 }
                 let small = self.threads > 0 && entry.size.is_some_and(|s| s <= SMALL_FILE);
                 self.current = if small {
                     Current::Memory(target, Vec::with_capacity(entry.size.unwrap_or(0) as usize))
                 } else {
-                    let file = File::create(&target)?;
-                    Current::File(target, BufWriter::with_capacity(256 * 1024, file))
+                    let part = part_path(&target);
+                    let file = File::create(&part)?;
+                    Current::File { target, part, w: BufWriter::with_capacity(256 * 1024, file) }
                 };
                 Ok(Some(match &mut self.current {
                     Current::Memory(_, buf) => Box::new(buf),
-                    Current::File(_, w) => Box::new(w),
+                    Current::File { w, .. } => Box::new(w),
                     Current::None => unreachable!(),
                 }))
             }
@@ -298,14 +324,19 @@ impl ExtractSink for DiskSink {
         });
         match std::mem::replace(&mut self.current, Current::None) {
             Current::None => return Ok(()),
-            Current::File(path, w) => {
+            Current::File { target, part, w } => {
                 let file = w.into_inner().map_err(|e| e.into_error())?;
                 if let Some(t) = mtime {
                     let _ = file.set_modified(t);
                 }
                 drop(file);
+                // Complete: it takes its real name (replacing an older file).
+                if let Err(e) = fs::rename(&part, &target) {
+                    let _ = fs::remove_file(&part);
+                    return Err(Error::Io(e));
+                }
                 if let Some(z) = &self.zone {
-                    z.apply(&path);
+                    z.apply(&target);
                 }
             }
             Current::Memory(path, data) => {
@@ -320,9 +351,11 @@ impl ExtractSink for DiskSink {
     }
 
     fn abort(&mut self, _entry: &Entry) {
-        if let Current::File(path, w) = std::mem::replace(&mut self.current, Current::None) {
+        if let Current::File { target, part, w } = std::mem::replace(&mut self.current, Current::None) {
             drop(w);
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(part);
+            // It was never written under its real name.
+            self.report.created_files.retain(|p| *p != target);
         }
     }
 }

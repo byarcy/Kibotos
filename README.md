@@ -51,7 +51,7 @@ For any selection, the context menu also offers *Compress to "name.zip"*, *Compr
 | Del | Archive view: remove the selection from the archive (asks first) |
 | F2, or a slow second click | Archive view: rename a file or folder |
 | Ctrl+Shift+N | Archive view: new folder in the current folder |
-| Esc | Clear the filter; cancel an extraction in the progress window |
+| Esc | Clear the filter; in the progress window, ask to cancel |
 | Alt+P | In the progress window: *Pause* / *Resume* |
 | Ctrl+O | Open an archive |
 | Ctrl+L, Alt+D | Type a path in the path bar |
@@ -135,6 +135,8 @@ RAR support is **extraction only** and always will be: the unRAR license forbids
 Levels: *No compression*, *Fast*, *Normal* and *Maximum*. The dialog remembers the last format and level (in `HKCU\Software\Kibotos\Settings`).
 
 The progress window (extracting, creating, changing an archive, SHA-256) shows elapsed and remaining time and has *Pause* and *Cancel*. Pausing stops reading and writing at the next chunk; the bar turns yellow and the paused time is left out of the elapsed time and the speed. With 7z, and with multi-threaded xz and zstd, the threads first finish the block they already hold (on the test PC the CPU was idle after about 15 s). Cancelling also ends a pause, and never leaves a partial file.
+
+*Cancel*, Esc and the window's close button ask first (*Keep working* is the default), and the work is paused while the question is open. Closing the main window during an extraction asks too: *Keep working*, *Close when done* or *Cancel and close*. After a cancelled extraction Kibotós says how many files were extracted and offers to delete them (*Keep* is the default); only what that extraction created is deleted, never files that were already there, and folders only if they are left empty. The same question appears after cancelling an extraction started from the Explorer menu. Large files are written to `name.kibotos-part` and renamed when complete, so a file is never left half-written under its real name, and a file being replaced keeps its old content until the new one is complete. If Windows is shutting down or signing out while Kibotós works, it shows a reason on the shutdown screen and holds it back; if the shutdown is forced anyway, it stops cleanly first.
 
 The archive is written to `name.kibotos-part` and renamed when complete, so cancelling or an error never leaves a half-written archive. Links and junctions inside the folders are not followed (they are listed as skipped), files that cannot be read are skipped and listed at the end, and an archive created inside one of its own folders does not include itself.
 

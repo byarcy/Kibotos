@@ -116,7 +116,7 @@ pub(super) fn offer_install(hwnd: HWND, offer: Option<Offer>) {
 
 /// Ayuda › Buscar actualizaciones.
 pub(super) fn manual_check(hwnd: HWND) {
-    let (result, _) = crate::task::run(Some(hwnd), t::PROGRESS_CHECKING, "GitHub", |_| Ok(update::latest()));
+    let (result, _) = crate::task::run(Some(hwnd), crate::progress::Kind::Other, t::PROGRESS_CHECKING, "GitHub", |_| Ok(update::latest()));
     match result {
         Ok(Ok(tag)) if update::is_newer(&tag) => show_new_version(hwnd, &tag),
         Ok(Ok(_)) => dialogs::message(hwnd, t::NEW_VERSION_TITLE, &strings::up_to_date(), MB_ICONINFORMATION),

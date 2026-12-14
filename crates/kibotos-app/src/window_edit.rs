@@ -125,7 +125,7 @@ pub(super) fn apply(hwnd: HWND, changes: Changes, after: Option<AfterLoad>, reop
         let opts = UpdateOptions { password: password.clone(), encrypt_new: encrypted, level, threads: 0 };
         let (p2, c2, check) = (path.clone(), changes.clone(), needs_password);
         let title = format!("{} {name}", t::PROGRESS_UPDATING);
-        let (result, took) = crate::task::run(Some(hwnd), &title, &name, move |ctl| {
+        let (result, took) = crate::task::run(Some(hwnd), crate::progress::Kind::Update, &title, &name, move |ctl| {
             if check {
                 verify_password(&p2, opts.password.as_deref(), ctl)?;
             }
@@ -584,7 +584,7 @@ pub(super) fn sha256_selected(hwnd: HWND) {
         }
         let (p2, pw, ids2) = (path.clone(), password.clone(), ids.clone());
         let title = format!("{} {name}", t::PROGRESS_HASHING);
-        let (result, _) = crate::task::run(Some(hwnd), &title, &name, move |ctl| {
+        let (result, _) = crate::task::run(Some(hwnd), crate::progress::Kind::Other, &title, &name, move |ctl| {
             let mut reader = kibotos_core::open(&p2, &OpenOptions { password: pw })?;
             kibotos_core::sha256(reader.as_mut(), &ids2, ctl)
         });
