@@ -3,7 +3,12 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-cargo build --release -p kibotos-app
+# Rust writes the source paths of the dependencies in the .exe (for panic
+# messages): leave out the user folder. This adds to .cargo\config.toml.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$remap = "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$cargoHome=cargo']"
+
+cargo build --release -p kibotos-app --config $remap
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Ask Cargo where the build went, so CARGO_TARGET_DIR and build.target-dir
