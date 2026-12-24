@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use kibotos_core::zone::{Zone, ZonePolicy};
+use kibotos_core::zone::Zone;
 use kibotos_core::{
-    ArchiveReader, Conflict, Control, DiskSink, Entry, EntryId, EntryKind, ExtractReport, ExtractSink, OpenOptions,
+    ArchiveReader, Conflict, Control, DiskSink, Entry, EntryId, EntryKind, Error, ExtractReport, ExtractSink, OpenOptions,
     Overwrite, Timestamp,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -46,6 +46,9 @@ impl Dest {
 
 pub struct ExtractJob {
     pub archive: PathBuf,
+    /// The archive already open, if there is a copy of the reader to spare
+    /// (see `ArchiveReader::duplicate`); otherwise the worker opens it.
+    pub reader: Option<Box<dyn ArchiveReader>>,
     pub password: Option<String>,
     /// `None` extracts everything.
     pub ids: Option<Vec<EntryId>>,
@@ -59,6 +62,23 @@ pub struct ExtractJob {
     pub open_after: Option<PathBuf>,
     /// With `open_after`: show Windows' "Open with" list instead.
     pub open_with: bool,
+}
+
+impl ExtractJob {
+    /// Everything in `archive`, into `dest`.
+    pub fn new(archive: PathBuf, dest: Dest) -> ExtractJob {
+        ExtractJob {
+            archive,
+            reader: None,
+            password: None,
+            ids: None,
+            bases: Vec::new(),
+            dest,
+            verify: true,
+            open_after: None,
+            open_with: false,
+        }
+    }
 }
 
 pub struct ExtractDone {
@@ -89,18 +109,20 @@ pub fn undo(report: &ExtractReport) -> usize {
     failed
 }
 
-/// After a cancelled extraction: says how many files it left and offers to
-/// remove them (keeping them is the default). Returns whether they were
-/// removed.
-pub fn offer_undo(owner: HWND, partial: Option<&ExtractReport>, dest: &Path) -> bool {
+/// After an extraction that was cancelled or failed (`why`): says how many
+/// files it left and offers to remove them (keeping them is the default).
+/// Returns whether they were removed.
+pub fn offer_undo(owner: HWND, why: &Error, partial: Option<&ExtractReport>, dest: &Path) -> bool {
     use crate::strings::{self, t};
     let Some(report) = partial.filter(|r| !r.created_files.is_empty() || !r.created_dirs.is_empty()) else { return false };
     const DELETE: i32 = 100;
     const KEEP: i32 = 101;
+    let cancelled = matches!(why, Error::Cancelled);
+    let title = if cancelled { t::UNDO_TITLE } else { t::UNDO_TITLE_ERROR };
     let choice = dialogs::choose(
         owner,
-        t::UNDO_TITLE,
-        &strings::undo_main(report.created_files.len()),
+        title,
+        &strings::undo_main(report.created_files.len(), cancelled),
         &strings::undo_text(&dest.display().to_string()),
         &[(KEEP, t::UNDO_KEEP), (DELETE, t::UNDO_DELETE)],
     );
@@ -110,7 +132,7 @@ pub fn offer_undo(owner: HWND, partial: Option<&ExtractReport>, dest: &Path) -> 
     let failed = undo(report);
     if failed > 0 {
         let icon = windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
-        dialogs::message(owner, t::UNDO_TITLE, &strings::undo_failed(failed), icon);
+        dialogs::message(owner, title, &strings::undo_failed(failed), icon);
     }
     true
 }
@@ -138,14 +160,15 @@ pub fn folder_name(archive: &Path) -> String {
             }
         }
     }
-    // Strip archive-like extensions, at most two (".tar.gz").
-    const EXTS: &[&str] = &[
-        "zip", "jar", "apk", "cbz", "7z", "rar", "cbr", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst",
-        "tzst", "gzip", "bzip2", "zstd", "lz4", "tlz4", "lzma", "tlz", "lz", "z", "taz", "iso", "cab", "msi",
-    ];
+    // Strip archive extensions, at most two (".tar.gz"): the ones Kibotós
+    // opens, but ".001" (dealt with above), and some long forms.
+    let known = |ext: &str| {
+        let opens = crate::file_types::EXTENSIONS.iter().filter(|e| **e != "001");
+        opens.chain(&["gzip", "bzip2", "zstd"]).any(|e| e.eq_ignore_ascii_case(ext))
+    };
     for _ in 0..2 {
         match name.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() && EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) => name = stem,
+            Some((stem, ext)) if !stem.is_empty() && known(ext) => name = stem,
             _ => break,
         }
     }
@@ -192,23 +215,29 @@ impl ExtractSink for NullSink {
     }
 }
 
-/// Decodes the smallest selected encrypted entry, so a wrong password is
-/// reported before anything is written to disk.
-fn verify_password(reader: &mut dyn ArchiveReader, ids: &[EntryId]) -> kibotos_core::Result<()> {
-    const MAX_TEST: u64 = 16 << 20;
+/// Largest entry decoded only to check the password before extracting. With
+/// nothing smaller to try, the extraction itself tells.
+const MAX_TEST: u64 = 16 << 20;
+
+/// Decodes the smallest encrypted file among `ids` (`None`: all of them), so
+/// that a wrong password is reported before anything is written. Nothing is
+/// checked if it is larger than `max`.
+pub fn verify_password(reader: &mut dyn ArchiveReader, ids: Option<&[EntryId]>, max: u64, ctl: &Control) -> kibotos_core::Result<()> {
+    let size = |e: &Entry| e.size.unwrap_or(u64::MAX);
+    let smallest = |entries: &mut dyn Iterator<Item = &Entry>| {
+        entries.filter(|e| e.encrypted && e.kind == EntryKind::File).min_by_key(|e| size(e)).filter(|e| size(e) <= max).map(|e| e.id)
+    };
     let entries = reader.entries();
-    let smallest = ids
-        .iter()
-        .map(|&id| &entries[id as usize])
-        .filter(|e| e.encrypted && e.kind == EntryKind::File)
-        .min_by_key(|e| e.size.unwrap_or(u64::MAX));
-    match smallest {
-        Some(e) if e.size.unwrap_or(u64::MAX) <= MAX_TEST => {
-            let id = e.id;
-            reader.extract(&[id], &mut NullSink, &Control::new())
-        }
-        _ => Ok(()),
+    let id = match ids {
+        Some(ids) => smallest(&mut ids.iter().filter_map(|&id| entries.get(id as usize))),
+        None => smallest(&mut entries.iter()),
+    };
+    if let Some(id) = id {
+        reader.extract(&[id], &mut NullSink, ctl)?;
+        // It does not count as progress.
+        ctl.restart();
     }
+    Ok(())
 }
 
 fn conflict_from_code(code: isize) -> Conflict {
@@ -251,54 +280,57 @@ pub unsafe fn take_done(lp: LPARAM) -> ExtractDone {
     *unsafe { Box::from_raw(lp.0 as *mut ExtractDone) }
 }
 
+/// Asks the UI thread what to do with a file that exists, and waits.
+fn ask_target(target: isize, path: &Path, entry: &Entry) -> Conflict {
+    let q = ConflictQuery { target: path.to_path_buf(), size: entry.size, modified: entry.modified };
+    let answer = unsafe { SendMessageW(HWND(target as _), WM_APP_CONFLICT, None, Some(LPARAM(&q as *const _ as isize))) };
+    conflict_from_code(answer.0)
+}
+
+/// Extracts `job` on this thread. `target` answers the questions.
+fn extract(target: isize, mut job: ExtractJob, ctl: &Control) -> ExtractDone {
+    let t0 = Instant::now();
+    let mut dest = job.dest.shown().to_path_buf();
+    let mut partial = None;
+    let reader = job.reader.take();
+    let result = (|| {
+        let mut reader = match reader {
+            Some(r) => r,
+            None => kibotos_core::open_with(&job.archive, &OpenOptions { password: job.password.clone() }, ctl)?,
+        };
+        let ids = match &job.ids {
+            Some(ids) => ids.clone(),
+            None => (0..reader.entries().len() as EntryId).collect(),
+        };
+        if let Dest::Smart { parent, folder_name } = &job.dest {
+            dest = if root_items(reader.entries()) > 1 { parent.join(folder_name) } else { parent.clone() };
+        }
+        if job.verify {
+            verify_password(reader.as_mut(), Some(&ids), MAX_TEST, ctl)?;
+        }
+        // Mark of the Web: what comes out of a downloaded archive is as
+        // much from the internet as the archive.
+        let zone = kibotos_core::zone::read(&job.archive).map(|data| Zone { data });
+        let ask = Box::new(move |path: &Path, entry: &Entry| ask_target(target, path, entry));
+        let mut sink = DiskSink::new(&dest).bases(&job.bases).overwrite(Overwrite::Ask).on_conflict(ask).zone(zone);
+        let extracted = reader.extract(&ids, &mut sink, ctl);
+        let (report, written) = sink.close_with_report();
+        match extracted.and(written) {
+            Ok(()) => Ok(report),
+            Err(e) => {
+                partial = Some(report);
+                Err(e)
+            }
+        }
+    })();
+    ExtractDone { job, dest, result, partial, secs: t0.elapsed().as_secs_f64() }
+}
+
 /// Runs `job` on a worker thread. `target` receives the messages.
 pub fn spawn(target: HWND, job: ExtractJob, ctl: Arc<Control>) {
     let target = target.0 as isize;
     std::thread::spawn(move || {
-        let t0 = Instant::now();
-        let mut dest = job.dest.shown().to_path_buf();
-        let mut partial = None;
-        let result = (|| {
-            let opts = OpenOptions { password: job.password.clone() };
-            let mut reader = kibotos_core::open(&job.archive, &opts)?;
-            let all: Vec<EntryId>;
-            let ids = match &job.ids {
-                Some(ids) => ids.as_slice(),
-                None => {
-                    all = (0..reader.entries().len() as EntryId).collect();
-                    &all
-                }
-            };
-            if let Dest::Smart { parent, folder_name } = &job.dest {
-                dest = if root_items(reader.entries()) > 1 { parent.join(folder_name) } else { parent.clone() };
-            }
-            if job.verify {
-                verify_password(reader.as_mut(), ids)?;
-            }
-            let ask = Box::new(move |path: &Path, entry: &Entry| {
-                let q = ConflictQuery { target: path.to_path_buf(), size: entry.size, modified: entry.modified };
-                // Blocks this worker until the UI thread answers.
-                let r = unsafe {
-                    SendMessageW(HWND(target as _), WM_APP_CONFLICT, None, Some(LPARAM(&q as *const _ as isize)))
-                };
-                conflict_from_code(r.0)
-            });
-            // Mark of the Web: everything opened from a downloaded archive,
-            // risky types when extracting in bulk.
-            let policy = if job.open_after.is_some() { ZonePolicy::All } else { ZonePolicy::Risky };
-            let zone = kibotos_core::zone::read(&job.archive).map(|data| Zone { data, policy });
-            let mut sink = DiskSink::new(&dest).bases(&job.bases).overwrite(Overwrite::Ask).on_conflict(ask).zone(zone);
-            let extracted = reader.extract(ids, &mut sink, &ctl);
-            let closed = sink.close();
-            match extracted {
-                Ok(()) => closed,
-                Err(e) => {
-                    partial = closed.ok();
-                    Err(e)
-                }
-            }
-        })();
-        let done = Box::into_raw(Box::new(ExtractDone { job, dest, result, partial, secs: t0.elapsed().as_secs_f64() }));
+        let done = Box::into_raw(Box::new(extract(target, job, &ctl)));
         unsafe {
             if PostMessageW(Some(HWND(target as _)), WM_APP_EXTRACTED, WPARAM(0), LPARAM(done as isize)).is_err() {
                 drop(Box::from_raw(done));
@@ -323,8 +355,67 @@ mod tests {
         assert_eq!(f(r"C:\x\fotos.z01"), "fotos");
         assert_eq!(f(r"C:\x\copia.tar.gz.002"), "copia");
         assert_eq!(f(r"C:\x\notas.v2.zip"), "notas.v2");
+        assert_eq!(f(r"C:\x\copia.tar.zstd"), "copia");
+        assert_eq!(f(r"C:\x\disco.iso"), "disco");
         assert_eq!(f(r"C:\x\sin-extension"), "sin-extension (extraído)");
         assert_eq!(f(r"C:\x\.zip"), ".zip (extraído)");
+    }
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kibotos-job-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn archive(dir: &Path, password: Option<&str>) -> PathBuf {
+        std::fs::write(dir.join("a.txt"), b"one").unwrap();
+        std::fs::write(dir.join("b.txt"), b"two").unwrap();
+        let out = dir.join("x.zip");
+        let opts = kibotos_core::CreateOptions { password: password.map(str::to_owned), ..Default::default() };
+        kibotos_core::create(&out, &[dir.join("a.txt"), dir.join("b.txt")], &opts, &Control::new()).unwrap();
+        out
+    }
+
+    #[test]
+    fn wrong_passwords_are_found_before_writing() {
+        let dir = dir("password");
+        let archive = archive(&dir, Some("right"));
+        let check = |password: &str, max: u64| {
+            let mut r = kibotos_core::open(&archive, &OpenOptions { password: Some(password.into()) }).unwrap();
+            verify_password(r.as_mut(), None, max, &Control::new())
+        };
+        assert!(check("right", u64::MAX).is_ok());
+        assert!(matches!(check("wrong", u64::MAX), Err(Error::WrongPassword)));
+        assert!(check("wrong", 1).is_ok(), "nothing small enough to check");
+
+        let job = ExtractJob { password: Some("wrong".into()), ..ExtractJob::new(archive, Dest::Folder(dir.join("out"))) };
+        let done = extract(0, job, &Control::new());
+        assert!(matches!(done.result, Err(Error::WrongPassword)));
+        assert!(done.partial.is_none() && !dir.join("out").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The disk filling up, a file in use...: what was written has to be
+    /// known, to offer to remove it.
+    #[test]
+    fn a_failed_extraction_can_be_undone() {
+        let dir = dir("undo");
+        let archive = archive(&dir, None);
+        let out = dir.join("out");
+        // There is no window to ask, so the file that exists stops it.
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("mine.txt"), b"mine").unwrap();
+        std::fs::write(out.join("b.txt"), b"in use").unwrap();
+        let done = extract(0, ExtractJob::new(archive, Dest::Folder(out.clone())), &Control::new());
+        assert!(done.result.is_err());
+        let partial = done.partial.expect("what was written");
+        assert_eq!(partial.created_files, [out.join("a.txt")]);
+        assert_eq!(undo(&partial), 0);
+        assert!(!out.join("a.txt").exists());
+        assert_eq!(std::fs::read(out.join("mine.txt")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"in use");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

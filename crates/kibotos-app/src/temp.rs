@@ -70,7 +70,8 @@ pub fn new_slot() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn mtime(file: &Path) -> Option<SystemTime> {
+/// Modification time: which version of a file this is.
+pub fn mtime(file: &Path) -> Option<SystemTime> {
     std::fs::metadata(file).and_then(|m| m.modified()).ok()
 }
 
@@ -134,13 +135,13 @@ pub fn decline(file: &Path) {
     });
 }
 
-/// Takes the current version of `file` as the new baseline (it was saved
-/// into the archive, or the user chose not to).
-pub fn accept(file: &Path) {
-    let now = mtime(file);
+/// Takes a version of `file` as the new baseline: the one that was saved
+/// into the archive. Saving takes a while, and the file may have changed
+/// again meanwhile: that newer version is still to be saved.
+pub fn accept(file: &Path, saved: Option<SystemTime>) {
     OPENED.with(|o| {
         for f in o.borrow_mut().iter_mut().filter(|f| f.file == file) {
-            f.mtime = now;
+            f.mtime = saved;
         }
     });
 }
@@ -184,5 +185,34 @@ pub fn clean_stale() {
         if process_start(pid) != Some(start) {
             let _ = std::fs::remove_dir_all(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_made_while_saving_are_not_forgotten() {
+        let dir = std::env::temp_dir().join(format!("kibotos-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, archive) = (dir.join("a.txt"), dir.join("a.zip"));
+        let write = |text: &str, secs: u64| {
+            std::fs::write(&file, text).unwrap();
+            let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        };
+        write("extracted", 0);
+        track(&file, &archive, "a.txt");
+        assert!(edited(&archive).is_empty());
+        write("first edit", 10);
+        assert_eq!(edited(&archive).len(), 1);
+        let saved = mtime(&file);
+        write("second edit, while the first one is being saved", 20);
+        accept(&file, saved);
+        assert_eq!(edited(&archive).len(), 1, "the second edit is still to be saved");
+        accept(&file, mtime(&file));
+        assert!(edited(&archive).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

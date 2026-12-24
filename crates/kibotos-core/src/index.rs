@@ -35,7 +35,10 @@ struct Builder<'a> {
     nodes: Vec<Node>,
     names: String,
     lower: String,
-    dirs: HashMap<&'a str, NodeId>,
+    /// Folders by parent and name. Keyed by one name at a time, not by the
+    /// whole path: hashing every prefix of a path nested thousands of
+    /// levels deep would take quadratic time.
+    dirs: HashMap<(NodeId, &'a str), NodeId>,
     last_dir: (&'a str, NodeId),
 }
 
@@ -63,22 +66,20 @@ impl<'a> Builder<'a> {
 
     /// Returns the node for a folder path, creating missing folders.
     fn dir(&mut self, path: &'a str) -> NodeId {
-        if path.is_empty() {
-            return ArchiveIndex::ROOT;
-        }
         if self.last_dir.0 == path {
             return self.last_dir.1;
         }
-        let id = match self.dirs.get(path) {
-            Some(&id) => id,
-            None => {
-                let (parent_path, name) = split_last(path);
-                let parent = self.dir(parent_path);
-                let id = self.push(parent, name, NO_ENTRY, true);
-                self.dirs.insert(path, id);
-                id
-            }
-        };
+        let mut id = ArchiveIndex::ROOT;
+        for name in path.split('/').filter(|n| !n.is_empty()) {
+            id = match self.dirs.get(&(id, name)) {
+                Some(&known) => known,
+                None => {
+                    let new = self.push(id, name, NO_ENTRY, true);
+                    self.dirs.insert((id, name), new);
+                    new
+                }
+            };
+        }
         self.last_dir = (path, id);
         id
     }
@@ -269,6 +270,15 @@ mod tests {
         ix.entries_under(a, &mut under);
         under.sort();
         assert_eq!(under, [0, 1, 2]);
+    }
+
+    #[test]
+    fn deep_paths_do_not_overflow_the_stack() {
+        let deep = "d/".repeat(200_000);
+        let e = entries(&[(&format!("{deep}a.txt"), EntryKind::File), (&format!("{deep}b.txt"), EntryKind::File)]);
+        let ix = ArchiveIndex::build(&e);
+        assert_eq!(ix.len(), 200_003);
+        assert_eq!(ix.path(200_001).len(), deep.len() + "a.txt".len());
     }
 
     #[test]

@@ -139,6 +139,28 @@ fn passwords_protect_zip_and_7z() {
     assert!(r.entries().iter().any(|e| &*e.path == "datos/hola.txt"));
 }
 
+/// Small files are encrypted in parallel and large ones streamed: the order
+/// and the content must be those of the disk.
+#[test]
+fn encrypted_zip_mixes_small_and_large_files() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(src.join("empty")).unwrap();
+    for i in 0..150 {
+        std::fs::write(src.join(format!("f{i:03}.bin")), noise(i * 37, i as u32 + 1)).unwrap();
+    }
+    std::fs::write(src.join("f050-large.bin"), noise((8 << 20) + 5, 9)).unwrap();
+    let out = dir.path().join("a.zip");
+    let opts = CreateOptions { format: CreateFormat::Zip, password: Some("x".into()), level: Level::Fast, ..Default::default() };
+    let report = create(&out, std::slice::from_ref(&src), &opts);
+    assert_eq!(report.files, 151);
+    let (r, files) = read_back(&out, Some("x"));
+    assert_eq!(files, disk_files(&src));
+    assert!(r.entries().iter().all(|e| e.is_dir() || e.encrypted));
+    let names: Vec<_> = r.entries().iter().map(|e| e.path.to_string()).filter(|n| n.ends_with(".bin")).collect();
+    assert!(names.is_sorted(), "{names:?}");
+}
+
 #[test]
 fn several_inputs_and_name_clashes() {
     let dir = TempDir::new().unwrap();

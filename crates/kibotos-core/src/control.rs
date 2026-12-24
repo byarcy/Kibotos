@@ -114,7 +114,7 @@ impl Control {
     }
 
     /// Starts counting again from zero (a second phase of one operation).
-    pub(crate) fn restart(&self) {
+    pub fn restart(&self) {
         self.bytes_done.store(0, Relaxed);
         self.entries_done.store(0, Relaxed);
     }

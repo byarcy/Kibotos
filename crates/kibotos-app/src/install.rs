@@ -113,18 +113,27 @@ pub fn install() -> io::Result<PathBuf> {
         let mut stream = fresh.clone().into_os_string();
         stream.push(":Zone.Identifier");
         let _ = std::fs::remove_file(stream);
-        if target.exists() {
-            // A running copy can be renamed, not replaced.
-            let old = dir.join(format!("{EXE_NAME}.old"));
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(&target, &old)?;
-        }
-        std::fs::rename(&fresh, &target)?;
+        replace_exe(&fresh, &target, &dir.join(format!("{EXE_NAME}.old")))?;
     }
     integrate::install_exe(&target)?;
     shortcut(&target)?;
     register_uninstall(&target, &dir)?;
     Ok(target)
+}
+
+/// Puts `fresh` in the place of `target`, which is moved to `old`: a running
+/// copy can be renamed, not replaced. If that fails, `target` stays.
+fn replace_exe(fresh: &Path, target: &Path, old: &Path) -> io::Result<()> {
+    let installed = target.exists();
+    if installed {
+        let _ = std::fs::remove_file(old);
+        std::fs::rename(target, old)?;
+    }
+    std::fs::rename(fresh, target).inspect_err(|_| {
+        if installed {
+            let _ = std::fs::rename(old, target);
+        }
+    })
 }
 
 /// Removes the file left by an update over a running copy.
@@ -169,22 +178,9 @@ fn register_uninstall(exe: &Path, dir: &Path) -> io::Result<()> {
     k.set("UninstallString", &format!("\"{exe_s}\" --uninstall"))?;
     k.set("QuietUninstallString", &format!("\"{exe_s}\" --uninstall --quiet"))?;
     k.set("URLInfoAbout", "https://github.com/byarcy/Kibotos")?;
-    let today = {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let days = secs.div_euclid(86_400);
-        // Civil date from days since 1970 (Howard Hinnant's algorithm).
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = yoe + era * 400 + i64::from(m <= 2);
-        format!("{y:04}{m:02}{d:02}")
-    };
-    k.set("InstallDate", &today)?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let (y, m, d, ..) = kibotos_core::Timestamp::Utc(secs).civil();
+    k.set("InstallDate", &format!("{y:04}{m:02}{d:02}"))?;
     k.set_dword("NoModify", 1)?;
     k.set_dword("NoRepair", 1)?;
     let kb = std::fs::metadata(exe).map_or(0, |m| m.len().div_ceil(1024)) as u32;
@@ -209,8 +205,11 @@ pub fn uninstall() -> io::Result<()> {
     if is_installed_copy() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display());
-        std::process::Command::new("cmd.exe").args(["/d", "/c"]).raw_arg(&script).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        // Not quoted: cmd would take the quotes for those of the whole
+        // command, and System32 has no spaces in its path.
+        let system = crate::system::system32();
+        let script = format!("{}\\ping.exe -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", system.display(), dir.display());
+        std::process::Command::new(system.join("cmd.exe")).args(["/d", "/c"]).raw_arg(&script).creation_flags(CREATE_NO_WINDOW).spawn()?;
     } else {
         std::fs::remove_dir_all(&dir)?;
     }
@@ -220,6 +219,21 @@ pub fn uninstall() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_update_keeps_the_installed_copy() {
+        let dir = std::env::temp_dir().join(format!("kibotos-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [fresh, target, old] = ["new", "exe", "old"].map(|n| dir.join(n));
+        std::fs::write(&target, b"installed").unwrap();
+        assert!(replace_exe(&fresh, &target, &old).is_err(), "there is no new file");
+        assert_eq!(std::fs::read(&target).unwrap(), b"installed");
+        std::fs::write(&fresh, b"newer").unwrap();
+        replace_exe(&fresh, &target, &old).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"newer");
+        assert_eq!(std::fs::read(&old).unwrap(), b"installed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn versions() {

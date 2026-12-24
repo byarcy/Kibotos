@@ -50,8 +50,14 @@ fn long_name(file_name: &str) -> &str {
     file_name.rsplit('|').next().unwrap_or(file_name)
 }
 
+/// A text column. Columns are looked up by name in the package's own table
+/// definitions, so any of them may be missing.
 fn text(row: &msi::Row, col: &str) -> Option<String> {
-    row[col].as_str().map(str::to_owned)
+    row.has_column(col).then(|| row[col].as_str().map(str::to_owned)).flatten()
+}
+
+fn int(row: &msi::Row, col: &str) -> Option<i32> {
+    row.has_column(col).then(|| row[col].as_int()).flatten()
 }
 
 impl MsiBackend {
@@ -105,7 +111,7 @@ impl MsiBackend {
         let mut media = Vec::new();
         if pkg.has_table("Media") {
             for row in pkg.select_rows(Select::table("Media")).map_err(map_err)? {
-                let last_sequence = row["LastSequence"].as_int().map_or(0, i64::from);
+                let last_sequence = int(&row, "LastSequence").map_or(0, i64::from);
                 media.push(Media { last_sequence, cabinet: text(&row, "Cabinet").filter(|c| !c.is_empty()) });
             }
         }
@@ -119,15 +125,28 @@ impl MsiBackend {
                 let folder = text(&row, "Component_").and_then(|c| component_dir.get(&c).cloned());
                 let folder = folder.map(|d| resolve(&d)).unwrap_or_default();
                 let path = if folder.is_empty() { long_name(&name).to_owned() } else { format!("{folder}/{}", long_name(&name)) };
-                let sequence = row["Sequence"].as_int().map_or(0, i64::from);
+                let sequence = int(&row, "Sequence").map_or(0, i64::from);
                 let cabinet = media.iter().position(|m| m.last_sequence >= sequence).filter(|&m| media[m].cabinet.is_some());
                 let mut e = Entry::new(entries.len(), &path, EntryKind::File);
-                e.size = row["FileSize"].as_int().map(|s| u64::from(s as u32));
+                e.size = int(&row, "FileSize").map(|s| u64::from(s as u32));
                 entries.push(e);
                 keys.push((cabinet, key));
             }
         }
         Ok(MsiBackend { path: path.to_owned(), entries, keys, media, len })
+    }
+
+    /// The file of a cabinet that is not inside the package. Its name comes
+    /// from the package, so it could point anywhere: only the package's own
+    /// folder, and what is below it, may be read.
+    fn beside(&self, cabinet: &str) -> Result<PathBuf> {
+        let folder = self.path.parent().unwrap_or(Path::new(""));
+        let file = crate::safety::safe_join(folder, cabinet)
+            .map_err(|_| Error::Corrupt(format!("unsafe cabinet path: {cabinet}")))?;
+        if !file.is_file() {
+            return Err(Error::MissingVolume(cabinet.to_owned()));
+        }
+        Ok(file)
     }
 
     /// Extracts the wanted entries held by one cabinet.
@@ -152,8 +171,13 @@ impl MsiBackend {
             to_entry.insert(i, id);
             files.push(i);
         }
-        let entries = &self.entries;
-        cab.extract(&mut reader, &files, |i, data| pump.run(&entries[to_entry[&i]], data, sink, &Error::from_read))
+        cab.extract(&mut reader, &files, |i, data| {
+            // The size in the File table is only informative (it is wrong
+            // in some packages): the cabinet knows the real one.
+            let mut entry = self.entries[to_entry[&i]].clone();
+            entry.size = Some(u64::from(cab.files[i].size));
+            pump.run(&entry, data, sink, &Error::from_read)
+        })
     }
 }
 
@@ -177,24 +201,30 @@ impl ArchiveReader for MsiBackend {
                 None => return Err(Error::Unsupported("file not stored in the package".into())),
             }
         }
-        let mut pump = Pump::new(ctl, self.len);
+        // Cabinets beside the package count for the compression ratio.
+        let mut total = self.len;
+        let mut external: HashMap<usize, PathBuf> = HashMap::new();
+        for m in (0..self.media.len()).filter(|&m| !by_cabinet[m].is_empty()) {
+            let name = self.media[m].cabinet.as_deref().unwrap_or_default();
+            if !name.starts_with('#') {
+                let file = self.beside(name)?;
+                total += std::fs::metadata(&file)?.len();
+                external.insert(m, file);
+            }
+        }
+        let mut pump = Pump::new(ctl, total);
         let mut pkg: Option<Package<std::io::BufReader<Source>>> = None;
         for (m, wanted) in by_cabinet.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
-            let name = self.media[m].cabinet.as_deref().unwrap_or_default();
-            if let Some(stream) = name.strip_prefix('#') {
-                if pkg.is_none() {
-                    pkg = Some(Package::open(open_file(&self.path)?.0).map_err(map_err)?);
-                }
-                let reader = pkg.as_mut().unwrap().read_stream(stream).map_err(map_err)?;
-                self.extract_cabinet(reader, wanted, &mut pump, sink)?;
-            } else {
-                let beside = self.path.with_file_name(name);
-                if !beside.is_file() {
-                    return Err(Error::MissingVolume(name.to_owned()));
-                }
-                let (file, _) = open_file(&beside)?;
-                self.extract_cabinet(file, wanted, &mut pump, sink)?;
+            if let Some(file) = external.get(&m) {
+                self.extract_cabinet(open_file(file)?.0, wanted, &mut pump, sink)?;
+                continue;
             }
+            let stream = self.media[m].cabinet.as_deref().and_then(|c| c.strip_prefix('#')).unwrap_or_default();
+            if pkg.is_none() {
+                pkg = Some(Package::open(open_file(&self.path)?.0).map_err(map_err)?);
+            }
+            let reader = pkg.as_mut().unwrap().read_stream(stream).map_err(map_err)?;
+            self.extract_cabinet(reader, wanted, &mut pump, sink)?;
         }
         Ok(())
     }
@@ -203,6 +233,22 @@ impl ArchiveReader for MsiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cabinets_outside_the_folder_are_refused() {
+        let dir = std::env::temp_dir().join(format!("kibotos-msi-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        std::fs::write(dir.join("secret.cab"), b"x").unwrap();
+        std::fs::write(dir.join("inside/data.cab"), b"x").unwrap();
+        let msi = MsiBackend { path: dir.join("inside/a.msi"), entries: vec![], keys: vec![], media: vec![], len: 0 };
+        assert_eq!(msi.beside("data.cab").unwrap(), dir.join("inside").join("data.cab"));
+        assert!(matches!(msi.beside("gone.cab"), Err(Error::MissingVolume(_))));
+        let absolute = dir.join("secret.cab").display().to_string();
+        for name in ["../secret.cab", "..\\secret.cab", "\\\\server\\share\\x.cab", absolute.as_str(), "C:secret.cab", "NUL"] {
+            assert!(matches!(msi.beside(name), Err(Error::Corrupt(_))), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn names() {

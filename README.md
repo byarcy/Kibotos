@@ -26,7 +26,9 @@ The interface is in Spanish. Menu, button and dialog names in this README are tr
 
 The release build is a single `kibotos.exe` with the C runtime linked statically (see `.cargo/config.toml`), so it needs no Visual C++ Redistributable.
 
-Files opened from an archive go to `%TEMP%\Kibotos\<process>`, removed on exit (leftovers from closed instances are removed at the next start). If an opened file was saved by its program, Kibotós offers to save it back into the archive when you return to its window, and again on exit (for archives it cannot change, a copy next to the archive). Extracted and opened files inherit the archive's Mark of the Web, so SmartScreen and Office Protected View still apply.
+Files opened from an archive go to `%TEMP%\Kibotos\<process>`, removed on exit (leftovers from closed instances are removed at the next start). If an opened file was saved by its program, Kibotós offers to save it back into the archive when you return to its window, and again on exit (for archives it cannot change, a copy next to the archive). Every file extracted or opened from an archive that came from the internet inherits its Mark of the Web, whatever its type, so SmartScreen and Office Protected View still apply (about 0.15 ms per file; `kibotos-cli` does not copy the mark).
+
+Kibotós loads Windows' libraries only from Windows' own folders and starts Windows' programs by their full path, so a file planted next to the .exe in the Downloads folder is never run.
 
 Set `KIBOTOS_TIMING=<file>` to log startup timings (milliseconds since process creation) to that file.
 
@@ -100,7 +102,7 @@ Exit code: 0 success, 1 error, 2 cancelled.
 
 Explorer starts a context-menu command once per selected item, so choosing *Compress to ZIP* with 40 files selected starts 40 processes. They find each other (a named mutex and a message-only window per folder and command), hand their paths to the first one and exit, and that one makes a single archive once no new path has arrived for 0.4 s.
 
-It never changes the default program: Windows protects that choice, so pick Kibotós once via *Open with › Choose another app › Always*. Versions up to 0.2 used a single ProgID (`Kibotos.Archive`), which integrating again removes: a default chosen with those versions has to be chosen again. The registered path is the .exe's current location; integrate again after moving it. *Quitar integración* (or `--unintegrate`) deletes everything it wrote under `HKEY_CURRENT_USER`, keeping other programs' entries.
+It never changes the default program: Windows protects that choice, so pick Kibotós once via *Open with › Choose another app › Always*. Versions up to 0.2 used a single ProgID (`Kibotos.Archive`), which integrating again removes: a default chosen with those versions has to be chosen again. The registered path is the .exe's current location; integrate again after moving it. *Tools › Remove integration* (or `--unintegrate`) deletes everything it wrote under `HKEY_CURRENT_USER`, keeping other programs' entries.
 
 Labels are fixed text: registry verbs cannot show the archive name. Showing it (*Extract to "photos"*) needs a shell extension, a DLL loaded into Explorer, and the Windows 11 top-level menu also needs a signed package; both are left for a later version. Inside Kibotós the disk-view menu does show the name.
 
@@ -136,7 +138,7 @@ Levels: *No compression*, *Fast*, *Normal* and *Maximum*. The dialog remembers t
 
 The progress window (extracting, creating, changing an archive, SHA-256) shows elapsed and remaining time and has *Pause* and *Cancel*. Pausing stops reading and writing at the next chunk; the bar turns yellow and the paused time is left out of the elapsed time and the speed. With 7z, and with multi-threaded xz and zstd, the threads first finish the block they already hold (on the test PC the CPU was idle after about 15 s). Cancelling also ends a pause, and never leaves a partial file.
 
-*Cancel*, Esc and the window's close button ask first (*Keep working* is the default), and the work is paused while the question is open. Closing the main window during an extraction asks too: *Keep working*, *Close when done* or *Cancel and close*. After a cancelled extraction Kibotós says how many files were extracted and offers to delete them (*Keep* is the default); only what that extraction created is deleted, never files that were already there, and folders only if they are left empty. The same question appears after cancelling an extraction started from the Explorer menu. Large files are written to `name.kibotos-part` and renamed when complete, so a file is never left half-written under its real name, and a file being replaced keeps its old content until the new one is complete. If Windows is shutting down or signing out while Kibotós works, it shows a reason on the shutdown screen and holds it back; if the shutdown is forced anyway, it stops cleanly first.
+*Cancel*, Esc and the window's close button ask first (*Keep working* is the default), and the work is paused while the question is open. Closing the main window during an extraction asks too: *Keep working*, *Close when done* or *Cancel and close*. After an extraction that was cancelled or that failed halfway, Kibotós says how many files were extracted and offers to delete them (*Keep* is the default); only what that extraction created is deleted, never files that were already there, and folders only if they are left empty. The same question appears after an extraction started from the Explorer menu. *Cancel and close* also drops the archives that were still waiting. Large files are written to `name.kibotos-part` and renamed when complete, so a file is never left half-written under its real name, and a file being replaced keeps its old content until the new one is complete. If Windows is shutting down or signing out while Kibotós works, it shows a reason on the shutdown screen and holds it back; if the shutdown is forced anyway, it stops cleanly first.
 
 The archive is written to `name.kibotos-part` and renamed when complete, so cancelling or an error never leaves a half-written archive. Links and junctions inside the folders are not followed (they are listed as skipped), files that cannot be read are skipped and listed at the end, and an archive created inside one of its own folders does not include itself.
 
@@ -146,7 +148,7 @@ The archive is written to `name.kibotos-part` and renamed when complete, so canc
 |---|---|
 | ZIP (jar, apk, cbz) | Entries that stay are **copied still compressed** (and still encrypted), so renaming or deleting in a large ZIP costs little more than copying the file. Added and replaced files are compressed at the remembered level; in an encrypted archive they are encrypted too (AES-256, after checking the password). |
 | tar, tar.gz, tar.bz2, tar.xz, tar.zst | Rewritten in one pass from the old stream to the new one; kept entries keep their headers (links, modes, owners). |
-| 7z | Kept entries are extracted to a hidden folder next to the archive and everything is compressed again (solid blocks cannot be cut). Encrypted archives stay encrypted, and an archive whose file names were encrypted keeps them encrypted. |
+| 7z | Kept entries are extracted to a hidden folder next to the archive (if it is encrypted, to `%TEMP%\Kibotos` instead, so that decrypted files never appear beside it) and everything is compressed again (solid blocks cannot be cut). Encrypted archives stay encrypted, and an archive whose file names were encrypted keeps them encrypted. |
 | RAR, ISO, CAB, MSI, single compressed files, split archives | Read-only. RAR never: its license forbids creating RAR archives. |
 
 The new archive is written to `name.kibotos-part`, opened again to check that it lists what was planned (ZIP and 7z), and only then renamed over the original: a failure, a cancellation or a full disk leaves the original untouched. Changes in the list: *Delete* (Del), *Rename* (F2; a folder takes its content along; names Windows reserves or cannot store are refused), *New folder* (Ctrl+Shift+N, then type its name), and files dropped on the list. Files opened from the archive and saved by their program are offered back when Kibotós comes to the front (*Update the archive* or *Not now*; the latter is offered again on exit).
@@ -162,7 +164,7 @@ Measured on the release build run from an NVMe SSD (Windows 11, 12 logical cores
 | Cold start under 100 ms | Window visible in **56 ms**; *This PC* listed at 106 ms |
 | List a 100,000-entry ZIP under 300 ms | **77 ms** to open, index and sort on the worker thread; rows on screen 131 ms after launch |
 | Filter under 16 ms per keystroke | **2–15 ms** on 100,000 entries (worst case: every row matches), 8–11 ms of it repainting the list |
-| Single .exe under 5 MB, no runtime dependencies | **4.8 MB** with 29 icons (0.8 MB; the 256 px images are 256-color PNG), C runtime linked statically |
+| Single .exe under 5 MB, no runtime dependencies | **4.9 MB** with 29 icons (0.8 MB; the 256 px images are 256-color PNG), C runtime linked statically |
 
 Sorting by another column takes 1–6 ms: the name order is computed once (on several threads) and other keys only compare integers, with names as tie-breaker; reversing a column needs no sort at all. Multi-block `.xz` files (from `xz -T` or 7-Zip) decode on several threads when the file's index shows every block is small; memory stays under 512 MiB.
 
@@ -197,7 +199,7 @@ Versions are compared on the same archives with the console tools saved under `d
 
 ## Build and test
 
-Requires Rust stable and the MSVC Build Tools (C++ workload).
+Requires Rust 1.87 or later and the MSVC Build Tools (C++ workload).
 
 ```powershell
 .\package.ps1
@@ -232,7 +234,7 @@ target/release/kibotos-cli create backup.7z Documents Photos -f 7z -l max -p PAS
 ```
 
 ```bash
-target/release/kibotos-cli update backup.zip --rm old --mv docs=notas --add report.pdf --into notas --mkdir nueva
+target/release/kibotos-cli update backup.zip --rm old --mv docs=notes --add report.pdf --into notes --mkdir new
 ```
 
 ```bash

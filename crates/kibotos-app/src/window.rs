@@ -17,10 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use kibotos_core::view::{Ordering, Sort, SortKey, refine_rows};
-use kibotos_core::{ArchiveIndex, ArchiveReader, Control, Entry, EntryId, EntryKind, Error, NodeId, OpenOptions};
+use kibotos_core::{
+    ArchiveIndex, ArchiveReader, Control, Entry, EntryId, EntryKind, Error, ExtractReport, NodeId, OpenOptions,
+};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ, InvalidateRect, UpdateWindow,
+    COLOR_WINDOW, DeleteObject, HBRUSH, HFONT, HGDIOBJ, InvalidateRect, UpdateWindow,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
@@ -32,7 +34,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F2, VK_F5, VK_MENU, VK_NEXT,
     VK_PRIOR, VK_RETURN, VK_UP,
@@ -49,6 +51,7 @@ use crate::drag;
 use crate::fsview;
 use crate::icons::IconCache;
 use crate::job::{self, Dest, ExtractDone, ExtractJob, WM_APP_CONFLICT, WM_APP_EXTRACTED};
+use crate::popup::{message_font, scale};
 use crate::progress;
 use crate::temp;
 use crate::strings::{self, t};
@@ -158,6 +161,60 @@ struct LoadMsg {
     result: kibotos_core::Result<Opened>,
 }
 
+/// The extraction this window started. There is one at a time; the rest
+/// wait in `App::queue`.
+#[derive(Default)]
+enum JobState {
+    #[default]
+    Idle,
+    Running {
+        ctl: Arc<Control>,
+        /// Name of the archive, for the question asked when closing.
+        name: String,
+        purpose: Purpose,
+    },
+    /// The result of a [`Purpose::Drop`], until the loop that waits for it
+    /// picks it up.
+    Ended(Box<ExtractDone>),
+}
+
+/// What an extraction is for.
+#[derive(Clone, PartialEq, Eq)]
+enum Purpose {
+    /// Into a folder of the user's, shown in Explorer as it fills up.
+    Folder(PathBuf),
+    /// A file to open, in the session's temporary folder.
+    Open,
+    /// Files dropped on another program: also temporary, and waited for in
+    /// a nested loop (see [`extract_for_drop`]).
+    Drop,
+}
+
+impl JobState {
+    fn busy(&self) -> bool {
+        !matches!(self, JobState::Idle)
+    }
+
+    fn ctl(&self) -> Option<Arc<Control>> {
+        match self {
+            JobState::Running { ctl, .. } => Some(ctl.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What was answered to closing the window in the middle of an extraction.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Closing {
+    #[default]
+    No,
+    /// "Cerrar al terminar": when the last extraction ends.
+    WhenDone,
+    /// "Cancelar y cerrar": when the worker has stopped and removed the file
+    /// it was writing.
+    Cancelled,
+}
+
 #[derive(Default)]
 struct App {
     list: HWND,
@@ -188,26 +245,13 @@ struct App {
     image_list_set: bool,
     /// Texts last shown in the path bar and the two status parts.
     shown: (String, String, String),
-    /// The running extraction, if any (one at a time).
-    job: Option<Arc<Control>>,
-    /// The user closed the window during an extraction: close once it has
-    /// stopped and cleaned up its partial file.
-    close_pending: bool,
+    job: JobState,
+    closing: Closing,
     /// A drag dropped on the shell: waiting to learn the folder.
     drop_wait: Option<(drag::Watch, Pick)>,
     /// A folder or archive is being read: the list ignores clicks and keys
     /// (which would act on the old view) until it arrives; Esc cancels.
-    loading: bool,
-    /// Folder an extraction is writing to, refreshed in Explorer.
-    shell_dir: Option<PathBuf>,
-    /// An extraction the UI waits for in a nested loop (drop on another
-    /// program), and its result.
-    blocking: bool,
-    blocking_done: Option<ExtractDone>,
-    /// Name of the archive being extracted (for the close question).
-    job_name: String,
-    /// "Cerrar al terminar" was chosen while extracting.
-    close_when_done: bool,
+    loading: Option<Arc<Control>>,
     /// After an archive was changed: what to select once it is open again.
     after_load: Option<edit::AfterLoad>,
     /// Status text to show once the changed archive is open again.
@@ -245,10 +289,6 @@ fn ensure_com() {
             }
         }
     });
-}
-
-fn scale(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
 }
 
 fn send(h: HWND, msg: u32, wp: usize, lp: isize) -> LRESULT {
@@ -452,24 +492,10 @@ unsafe fn on_create(hwnd: HWND) {
     }
 }
 
-unsafe fn ui_font(dpi: u32) -> HFONT {
-    unsafe {
-        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS.0,
-            ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
-            0,
-            dpi,
-        );
-        CreateFontIndirectW(&ncm.lfMessageFont)
-    }
-}
-
 /// Fonts, column widths and layout for the window's current DPI.
 unsafe fn apply_dpi(hwnd: HWND, dpi: u32) {
     unsafe {
-        let font = ui_font(dpi);
+        let font = message_font(dpi);
         let (handles, old) = with_app(|a| {
             a.dpi = dpi;
             ([a.list, a.status, a.filter, a.path_label], std::mem::replace(&mut a.font, font))
@@ -600,7 +626,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_SHELL => {
-                if let Some(dir) = with_app(|a| a.shell_dir.clone()) {
+                let dir = with_app(|a| match &a.job {
+                    JobState::Running { purpose: Purpose::Folder(dir), .. } => Some(dir.clone()),
+                    _ => None,
+                });
+                if let Some(dir) = dir {
                     drag::shell_refresh(&dir);
                 }
                 LRESULT(0)
@@ -704,7 +734,7 @@ unsafe fn on_command(hwnd: HWND, id: u16) {
             ID_EXTRACT => on_extract(hwnd),
             ID_COMPRESS => {
                 // Disk view only: archives are not edited (yet).
-                if with_app(|a| a.fs.is_some() && !a.loading) {
+                if with_app(|a| a.fs.is_some() && a.loading.is_none()) {
                     let paths: Vec<PathBuf> = fs_selection().into_iter().map(|s| s.0).collect();
                     fs_compress(hwnd, paths, None);
                 }
@@ -783,7 +813,7 @@ unsafe fn on_notify(hwnd: HWND, lp: LPARAM) -> LRESULT {
 /// filter, and typing a character starts filtering.
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     unsafe {
-        if with_app(|a| a.loading) {
+        if with_app(|a| a.loading.is_some()) {
             match msg {
                 WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
                     if let Ok(c) = LoadCursorW(None, IDC_APPSTARTING) {
@@ -904,7 +934,7 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 unsafe fn open_dialog(hwnd: HWND) -> Option<PathBuf> {
     ensure_com();
-    let patterns = "*.zip;*.jar;*.apk;*.cbz;*.7z;*.rar;*.cbr;*.tar;*.gz;*.tgz;*.bz2;*.tbz;*.tbz2;*.xz;*.txz;*.zst;*.tzst";
+    let patterns = crate::file_types::EXTENSIONS.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
     let filter: Vec<u16> = format!("{}\0{patterns}\0{}\0*.*\0\0", t::FILTER_ARCHIVES, t::FILTER_ALL)
         .encode_utf16()
         .collect();
@@ -990,12 +1020,16 @@ fn split_archive_path(path: &Path) -> Option<(PathBuf, String)> {
 /// thread. The UI thread stays free; the result arrives as WM_APP_LOADED.
 /// `select` is a disk path to select in a folder listing.
 fn start_open(hwnd: HWND, target: Target, password: Option<String>, select: Option<PathBuf>) {
+    let ctl = Arc::new(Control::new());
     let (generation, sort) = with_app(|a| {
+        // What was being read is of no use any more.
+        if let Some(old) = a.loading.replace(ctl.clone()) {
+            old.cancel();
+        }
         a.generation += 1;
         (a.generation, a.sort)
     });
     timing::mark("open start", "");
-    with_app(|a| a.loading = true);
     let archive_like = matches!(&target, Target::Path(p) if fsview::is_archive_name(&p.to_string_lossy()));
     set_status(if archive_like { t::STATUS_OPENING } else { t::STATUS_READING }, "");
     update_cursor();
@@ -1015,7 +1049,7 @@ fn start_open(hwnd: HWND, target: Target, password: Option<String>, select: Opti
             Target::Path(path) => {
                 let (archive, inner) = split_archive_path(&path).unwrap_or((path.clone(), String::new()));
                 shown_path = archive.clone();
-                open_archive(hwnd_raw, archive, password.clone(), sort, t0)
+                open_archive(hwnd_raw, archive, password.clone(), sort, t0, &ctl)
                     .map(|l| Opened::Archive(l, (!inner.is_empty()).then_some(inner)))
             }
         };
@@ -1036,9 +1070,16 @@ fn list_place(place: fsview::Place, select: Option<PathBuf>) -> kibotos_core::Re
     fsview::list(place).map(|l| Opened::Folder(l, select)).map_err(Error::Io)
 }
 
-fn open_archive(target: isize, path: PathBuf, password: Option<String>, sort: Sort, t0: Instant) -> kibotos_core::Result<Loaded> {
+fn open_archive(
+    target: isize,
+    path: PathBuf,
+    password: Option<String>,
+    sort: Sort,
+    t0: Instant,
+    ctl: &Control,
+) -> kibotos_core::Result<Loaded> {
     let opts = OpenOptions { password: password.clone() };
-    kibotos_core::open(&path, &opts).map(|reader| {
+    kibotos_core::open_with(&path, &opts, ctl).map(|reader| {
         let index = ArchiveIndex::build(reader.entries());
         prefetch_icons(target, &index);
         let names = Ordering::by_name(&index);
@@ -1080,11 +1121,14 @@ fn prefetch_icons(target: isize, index: &ArchiveIndex) {
 }
 
 /// Esc while a folder or archive is being read: stay in the current view.
-/// The worker keeps going, but its result is dropped (old generation).
+/// The worker stops as soon as it can, and its result is dropped (old
+/// generation).
 fn cancel_loading() {
     with_app(|a| {
         a.generation += 1;
-        a.loading = false;
+        if let Some(ctl) = a.loading.take() {
+            ctl.cancel();
+        }
     });
     update_cursor();
     refresh_status();
@@ -1094,7 +1138,7 @@ fn cancel_loading() {
 fn update_cursor() {
     unsafe {
         let mut pt = POINT::default();
-        let (list, loading) = with_app(|a| (a.list, a.loading));
+        let (list, loading) = with_app(|a| (a.list, a.loading.is_some()));
         if GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == list {
             let id = if loading { IDC_APPSTARTING } else { IDC_ARROW };
             if let Ok(c) = LoadCursorW(None, id) {
@@ -1111,7 +1155,7 @@ unsafe fn on_loaded(hwnd: HWND, lp: LPARAM) {
         if msg.generation != current {
             return;
         }
-        with_app(|a| a.loading = false);
+        with_app(|a| a.loading = None);
         update_cursor();
         let opened = match msg.result {
             Ok(o) => o,
@@ -1321,7 +1365,7 @@ fn ctrl_down() -> bool {
 /// Enter or double-click on a row. Folders open; files open with their
 /// program. `locate` (Ctrl+Enter) shows a filter result in its folder.
 fn activate(row: usize, locate: bool) {
-    if with_app(|a| a.loading) {
+    if with_app(|a| a.loading.is_some()) {
         return; // the row belongs to the view being replaced
     }
     let hwnd = with_app(|a| unsafe { GetParent(a.list) }.unwrap_or_default());
@@ -1597,7 +1641,7 @@ fn pick(whole_view: bool, by_name: bool) -> Option<Pick> {
 /// Ctrl+E: the selected rows, or everything in view when nothing is
 /// selected, into a folder chosen by the user.
 fn on_extract(hwnd: HWND) {
-    if with_app(|a| a.job.is_some()) {
+    if with_app(|a| a.job.busy()) {
         return;
     }
     if with_app(|a| a.fs.is_some()) {
@@ -1614,9 +1658,15 @@ fn on_extract(hwnd: HWND) {
     extract_to(hwnd, p, dest);
 }
 
+/// A second reader of the open archive for a worker, if it is `archive` and
+/// can give one without listing everything again.
+fn spare_reader(archive: &Path) -> Option<Box<dyn ArchiveReader>> {
+    with_app(|a| a.archive.as_ref().filter(|l| l.path == archive)?.reader.duplicate())
+}
+
 /// Asks for the password if needed and starts extracting `p` into `dest`.
 fn extract_to(hwnd: HWND, p: Pick, dest: PathBuf) {
-    if p.ids.is_empty() || with_app(|a| a.job.is_some()) {
+    if p.ids.is_empty() || with_app(|a| a.job.busy()) {
         return;
     }
     let mut password = p.password;
@@ -1624,19 +1674,15 @@ fn extract_to(hwnd: HWND, p: Pick, dest: PathBuf) {
         let Some(pw) = dialogs::ask_password(hwnd, &file_name(&p.archive), false) else { return };
         password = Some(pw);
     }
-    start_extract(
-        hwnd,
-        ExtractJob {
-            archive: p.archive,
-            password,
-            ids: Some(p.ids),
-            bases: p.bases,
-            dest: Dest::Folder(dest),
-            verify: p.encrypted,
-            open_after: None,
-            open_with: false,
-        },
-    );
+    let job = ExtractJob {
+        reader: spare_reader(&p.archive),
+        password,
+        ids: Some(p.ids),
+        bases: p.bases,
+        verify: p.encrypted,
+        ..ExtractJob::new(p.archive, Dest::Folder(dest))
+    };
+    start_extract(hwnd, job);
 }
 
 // --------------------------------------------------------- context menu
@@ -1678,7 +1724,7 @@ fn on_context_menu(hwnd: HWND, lp: LPARAM) {
     }) else {
         return;
     };
-    let busy = with_app(|a| a.job.is_some());
+    let busy = with_app(|a| a.job.busy());
     unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         let add = |id: u32, text: &str, enabled: bool| {
@@ -1899,7 +1945,7 @@ fn show_properties(hwnd: HWND) {
 
 /// LVN_BEGINDRAG: drag the selected rows out of the window.
 fn begin_drag(list: HWND, pt: POINT) {
-    if with_app(|a| a.job.is_some() || a.drop_wait.is_some()) {
+    if with_app(|a| a.job.busy() || a.drop_wait.is_some()) {
         return;
     }
     let hwnd = unsafe { GetParent(list) }.unwrap_or_default();
@@ -1972,27 +2018,18 @@ fn extract_for_drop(hwnd: HWND, p: Pick) -> Option<Vec<PathBuf>> {
         let arc = a.archive.as_ref()?;
         Some(p.nodes.iter().map(|&n| arc.index.name(n).to_string()).collect())
     })?;
-    with_app(|a| {
-        a.blocking = true;
-        a.blocking_done = None;
-    });
-    start_extract(
-        hwnd,
-        ExtractJob {
-            archive: p.archive.clone(),
-            password,
-            ids: Some(p.ids),
-            bases: p.bases,
-            dest: Dest::Folder(slot.clone()),
-            verify: p.encrypted,
-            open_after: None,
-            open_with: false,
-        },
-    );
-    let done = unsafe { wait_blocking() };
-    with_app(|a| a.blocking = false);
-    let done = done?;
-    match &done.result {
+    let job = ExtractJob {
+        reader: spare_reader(&p.archive),
+        password,
+        ids: Some(p.ids),
+        bases: p.bases,
+        verify: p.encrypted,
+        ..ExtractJob::new(p.archive, Dest::Folder(slot.clone()))
+    };
+    launch(hwnd, job, Purpose::Drop);
+    let done = unsafe { wait_for_drop() };
+    close_if_asked(hwnd);
+    match &done?.result {
         Ok(report) => dialogs::show_blocked(hwnd, report),
         Err(Error::Cancelled) => {
             refresh_status();
@@ -2013,13 +2050,15 @@ fn extract_for_drop(hwnd: HWND, p: Pick) -> Option<Vec<PathBuf>> {
     (!files.is_empty()).then_some(files)
 }
 
-/// Pumps messages until the blocking extraction reports back. Esc cancels
+/// Pumps messages until a [`Purpose::Drop`] extraction ends. Esc cancels it
 /// (the mouse is still captured by the drag, so the button may not work).
-unsafe fn wait_blocking() -> Option<ExtractDone> {
+unsafe fn wait_for_drop() -> Option<ExtractDone> {
     let mut msg = MSG::default();
     loop {
-        if let Some(done) = with_app(|a| a.blocking_done.take()) {
-            return Some(done);
+        if with_app(|a| matches!(a.job, JobState::Ended(_))) {
+            if let JobState::Ended(done) = with_app(|a| std::mem::take(&mut a.job)) {
+                return Some(*done);
+            }
         }
         unsafe {
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -2027,7 +2066,7 @@ unsafe fn wait_blocking() -> Option<ExtractDone> {
                 return None;
             }
             if msg.message == WM_KEYDOWN && msg.wParam.0 as u16 == VK_ESCAPE.0 {
-                if let Some(ctl) = with_app(|a| a.job.clone()) {
+                if let Some(ctl) = with_app(|a| a.job.ctl()) {
                     ctl.cancel();
                 }
                 continue;
@@ -2046,7 +2085,7 @@ unsafe fn wait_blocking() -> Option<ExtractDone> {
 /// Extracts one file to a fresh temporary folder and opens it.
 fn open_entry(hwnd: HWND, node: NodeId, with: bool) {
     let Some((archive, password, id, path, encrypted)) = with_app(|a| {
-        if a.job.is_some() {
+        if a.job.busy() {
             return None;
         }
         let arc = a.archive.as_ref()?;
@@ -2072,19 +2111,17 @@ fn open_entry(hwnd: HWND, node: NodeId, with: bool) {
         let Some(pw) = dialogs::ask_password(hwnd, &file_name(&archive), false) else { return };
         password = Some(pw);
     }
-    start_extract(
-        hwnd,
-        ExtractJob {
-            archive,
-            password,
-            ids: Some(vec![id]),
-            bases: vec![base.to_string()],
-            dest: Dest::Folder(slot),
-            verify: encrypted,
-            open_after: Some(target.unwrap_or_default()),
-            open_with: with,
-        },
-    );
+    let job = ExtractJob {
+        reader: spare_reader(&archive),
+        password,
+        ids: Some(vec![id]),
+        bases: vec![base.to_string()],
+        verify: encrypted,
+        open_after: Some(target.unwrap_or_default()),
+        open_with: with,
+        ..ExtractJob::new(archive, Dest::Folder(slot))
+    };
+    start_extract(hwnd, job);
 }
 
 fn shell_open(hwnd: HWND, file: &Path, with: bool) {
@@ -2122,8 +2159,8 @@ fn shell_open(hwnd: HWND, file: &Path, with: bool) {
     }
 }
 
-/// Before closing: files edited after being opened from the archive would
-/// be lost with the temporary folder, so offer to keep copies.
+/// WM_CLOSE: whether the window may close now. If not, the user has been
+/// asked, and what they chose is under way.
 fn confirm_close(hwnd: HWND) -> bool {
     // A change, compression or hash runs with this window disabled: its
     // progress window asks whether to cancel it.
@@ -2131,123 +2168,164 @@ fn confirm_close(hwnd: HWND) -> bool {
         progress::ask_cancel();
         return false;
     }
-    // Never exit in the middle of an extraction without asking. The work
-    // is paused while the question is open.
-    if let Some(ctl) = with_app(|a| a.job.clone()) {
-        if with_app(|a| a.close_pending || a.close_when_done) {
-            return false; // already decided
-        }
-        let was_paused = ctl.is_paused();
-        ctl.pause();
-        let name = with_app(|a| a.job_name.clone());
-        const WHEN_DONE: i32 = 100;
-        const CANCEL_CLOSE: i32 = 101;
-        let choice = dialogs::choose(
-            hwnd,
-            t::CLOSE_BUSY_TITLE,
-            &strings::close_busy_main(&name),
-            t::CLOSE_BUSY_TEXT,
-            &[(IDCANCEL.0, t::KEEP_WORKING), (WHEN_DONE, t::CLOSE_WHEN_DONE), (CANCEL_CLOSE, t::CANCEL_AND_CLOSE)],
-        );
-        match choice {
-            CANCEL_CLOSE => {
-                // Close once the worker has stopped (it removes the file it
-                // was writing) and the user has answered about the rest.
-                ctl.cancel();
-                with_app(|a| a.close_pending = true);
-            }
-            WHEN_DONE => {
-                with_app(|a| a.close_when_done = true);
-                if !was_paused {
-                    ctl.resume();
-                }
-            }
-            _ => {
-                if !was_paused {
-                    ctl.resume();
-                }
-            }
-        }
+    // Never exit in the middle of an extraction without asking.
+    if with_app(|a| a.job.ctl().is_some()) {
+        close_during_job(hwnd);
         return false;
     }
+    close_with_edited_files(hwnd)
+}
+
+/// Asks whether to finish or to cancel the extraction before closing. The
+/// work is paused while the question is open.
+fn close_during_job(hwnd: HWND) {
+    let running = with_app(|a| match &a.job {
+        // Unless it has been answered already.
+        JobState::Running { ctl, name, .. } if a.closing == Closing::No => Some((ctl.clone(), name.clone())),
+        _ => None,
+    });
+    let Some((ctl, name)) = running else { return };
+    let was_paused = ctl.is_paused();
+    ctl.pause();
+    const WHEN_DONE: i32 = 100;
+    const CANCEL_CLOSE: i32 = 101;
+    let choice = dialogs::choose(
+        hwnd,
+        t::CLOSE_BUSY_TITLE,
+        &strings::close_busy_main(&name),
+        t::CLOSE_BUSY_TEXT,
+        &[(IDCANCEL.0, t::KEEP_WORKING), (WHEN_DONE, t::CLOSE_WHEN_DONE), (CANCEL_CLOSE, t::CANCEL_AND_CLOSE)],
+    );
+    let decided = match choice {
+        WHEN_DONE => Closing::WhenDone,
+        CANCEL_CLOSE => Closing::Cancelled,
+        _ => Closing::No,
+    };
+    if decided != Closing::No && !with_app(|a| a.job.ctl().is_some_and(|c| Arc::ptr_eq(&c, &ctl))) {
+        // It was about to end and did, with the question open: there is
+        // nothing to wait for.
+        return post_close(hwnd);
+    }
+    with_app(|a| a.closing = decided);
+    if decided == Closing::Cancelled {
+        ctl.cancel();
+    } else if !was_paused {
+        ctl.resume();
+    }
+}
+
+fn post_close(hwnd: HWND) {
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+}
+
+/// Closes the window if that was put off until now.
+fn close_if_asked(hwnd: HWND) -> bool {
+    let asked = with_app(|a| std::mem::take(&mut a.closing)) != Closing::No;
+    if asked {
+        post_close(hwnd);
+    }
+    asked
+}
+
+/// What to do with files edited after being opened from an archive.
+enum Edited {
+    /// Save them into the open archive.
+    Update,
+    /// Save copies next to their archives.
+    Copy,
+    Discard,
+    /// Do not close.
+    Stay,
+}
+
+/// Files edited after being opened from an archive would be lost with the
+/// temporary folder: offers to keep them. Returns whether to go on closing.
+fn close_with_edited_files(hwnd: HWND) -> bool {
     let mut modified = temp::modified();
     if modified.is_empty() {
         return true;
     }
-    const SAVE: i32 = 100;
-    const DISCARD: i32 = 101;
-    const UPDATE: i32 = 102;
     // Files from the open archive can be saved into it.
     let current = with_app(|a| a.archive.as_ref().map(|l| l.path.clone()));
     let ours = current.as_deref().map(temp::changed_from).unwrap_or_default();
-    let can_update = !ours.is_empty() && edit::editable(hwnd, false);
-    let intro = match &current {
-        Some(path) if can_update => strings::edited_text(&file_name(path)),
-        _ => t::MODIFIED_TEXT.to_owned(),
-    };
-    let mut content = format!("{intro}\n");
-    for (f, _) in &modified {
-        content.push_str(&format!("\n•  {}", file_name(f)));
-    }
-    let mut buttons = vec![(SAVE, t::SAVE_COPIES), (DISCARD, t::DISCARD), (IDCANCEL.0, t::CANCEL)];
-    if can_update {
-        buttons.insert(0, (UPDATE, t::UPDATE_ARCHIVE_BUTTON));
-    }
-    let mut choice = dialogs::choose(hwnd, t::MODIFIED_TITLE, t::MODIFIED_MAIN, &content, &buttons);
-    if choice == UPDATE {
-        if !edit::save_edited(hwnd, &ours, false) {
-            return false;
-        }
-        // Files from other archives still get copies.
-        modified.retain(|(f, _)| !ours.iter().any(|(o, _)| o == f));
-        if modified.is_empty() {
-            return true;
-        }
-        choice = SAVE;
-    }
-    match choice {
-        SAVE => {
-            let mut saved = Vec::new();
-            for (f, dir) in &modified {
-                match temp::save_copy(f, dir) {
-                    Ok(p) => saved.push(p.display().to_string()),
-                    Err(e) => {
-                        let text = format!("{} «{}»:\n{e}", t::COPY_FAILED, file_name(f));
-                        dialogs::message(hwnd, t::MODIFIED_TITLE, &text, MB_ICONERROR);
-                        return false;
-                    }
-                }
+    let into = current.filter(|_| !ours.is_empty() && edit::editable(hwnd, false));
+    match ask_about_edited(hwnd, &modified, into.as_deref()) {
+        Edited::Update => {
+            if !edit::save_edited(hwnd, &ours, false) {
+                return false;
             }
-            dialogs::message(hwnd, t::COPIES_SAVED, &saved.join("\n"), MB_ICONINFORMATION);
-            true
+            // Files from other archives still get copies.
+            modified.retain(|(f, _)| !ours.iter().any(|(o, _)| o == f));
+            modified.is_empty() || save_copies(hwnd, &modified)
         }
-        DISCARD => true,
-        _ => false,
+        Edited::Copy => save_copies(hwnd, &modified),
+        Edited::Discard => true,
+        Edited::Stay => false,
     }
 }
 
+/// `into`: the archive some of the files can be saved into.
+fn ask_about_edited(hwnd: HWND, modified: &[(PathBuf, PathBuf)], into: Option<&Path>) -> Edited {
+    const SAVE: i32 = 100;
+    const DISCARD: i32 = 101;
+    const UPDATE: i32 = 102;
+    let intro = into.map_or(t::MODIFIED_TEXT.to_owned(), |path| strings::edited_text(&file_name(path)));
+    let mut content = format!("{intro}\n");
+    for (f, _) in modified {
+        content.push_str(&format!("\n•  {}", file_name(f)));
+    }
+    let mut buttons = vec![(SAVE, t::SAVE_COPIES), (DISCARD, t::DISCARD), (IDCANCEL.0, t::CANCEL)];
+    if into.is_some() {
+        buttons.insert(0, (UPDATE, t::UPDATE_ARCHIVE_BUTTON));
+    }
+    match dialogs::choose(hwnd, t::MODIFIED_TITLE, t::MODIFIED_MAIN, &content, &buttons) {
+        UPDATE => Edited::Update,
+        SAVE => Edited::Copy,
+        DISCARD => Edited::Discard,
+        _ => Edited::Stay,
+    }
+}
+
+/// Copies each file to the folder of its archive. Returns whether all were.
+fn save_copies(hwnd: HWND, files: &[(PathBuf, PathBuf)]) -> bool {
+    let mut saved = Vec::new();
+    for (f, dir) in files {
+        match temp::save_copy(f, dir) {
+            Ok(p) => saved.push(p.display().to_string()),
+            Err(e) => {
+                let text = format!("{} «{}»:\n{e}", t::COPY_FAILED, file_name(f));
+                dialogs::message(hwnd, t::MODIFIED_TITLE, &text, MB_ICONERROR);
+                return false;
+            }
+        }
+    }
+    dialogs::message(hwnd, t::COPIES_SAVED, &saved.join("\n"), MB_ICONINFORMATION);
+    true
+}
+
 fn start_extract(hwnd: HWND, job: ExtractJob) {
+    let purpose = if job.open_after.is_some() { Purpose::Open } else { Purpose::Folder(job.dest.shown().to_path_buf()) };
+    launch(hwnd, job, purpose);
+}
+
+/// Runs `job` on a worker thread with the progress window. The result
+/// arrives as WM_APP_EXTRACTED (see [`on_extracted`]).
+fn launch(hwnd: HWND, job: ExtractJob, purpose: Purpose) {
     let ctl = Arc::new(Control::new());
-    let job_name = file_name(&job.archive);
-    with_app(|a| {
-        a.job = Some(ctl.clone());
-        a.job_name = job_name;
-    });
     let name = match &job.open_after {
         Some(target) => file_name(target),
         None => file_name(&job.archive),
     };
-    let verb = if job.open_after.is_some() { t::PROGRESS_OPENING } else { t::PROGRESS_EXTRACTING };
-    let title = format!("{verb} {name}");
+    let verb = if purpose == Purpose::Open { t::PROGRESS_OPENING } else { t::PROGRESS_EXTRACTING };
+    // Nothing of the user's is left behind when an extraction to the
+    // temporary folder is cancelled.
+    let to_folder = matches!(purpose, Purpose::Folder(_));
+    let kind = if to_folder { progress::Kind::Extract } else { progress::Kind::Other };
     let heading = format!("{name}  →  {}", job.dest.shown().display());
-    // Opening a file or dragging it out extracts to the session's temporary
-    // folder: nothing of the user's is left behind if that is cancelled.
-    let temporary = job.open_after.is_some() || with_app(|a| a.blocking);
-    let kind = if temporary { progress::Kind::Other } else { progress::Kind::Extract };
-    progress::open(Some(hwnd), kind, &title, &heading, ctl.clone());
+    with_app(|a| a.job = JobState::Running { ctl: ctl.clone(), name: file_name(&job.archive), purpose });
+    progress::open(Some(hwnd), kind, &format!("{verb} {name}"), &heading, ctl.clone());
     set_status(verb, "");
-    if job.open_after.is_none() && !with_app(|a| a.blocking) {
-        with_app(|a| a.shell_dir = Some(job.dest.shown().to_path_buf()));
+    if to_folder {
         unsafe {
             SetTimer(Some(hwnd), TIMER_SHELL, SHELL_REFRESH_MS, None);
         }
@@ -2255,118 +2333,137 @@ fn start_extract(hwnd: HWND, job: ExtractJob) {
     job::spawn(hwnd, job, ctl);
 }
 
+/// WM_APP_EXTRACTED: the worker has ended.
 unsafe fn on_extracted(hwnd: HWND, lp: LPARAM) {
     let done = unsafe { job::take_done(lp) };
     progress::close();
-    with_app(|a| a.job = None);
-    if with_app(|a| a.shell_dir.take()).is_some() {
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_SHELL);
+    match with_app(|a| std::mem::take(&mut a.job)) {
+        JobState::Running { purpose: Purpose::Drop, .. } => {
+            with_app(|a| a.job = JobState::Ended(Box::new(done)));
+            return;
         }
-        drag::shell_refresh(&done.dest);
-    }
-    if with_app(|a| a.blocking) {
-        with_app(|a| a.blocking_done = Some(done));
-        return;
-    }
-    let ExtractDone { mut job, dest, result, partial, secs } = done;
-    // Start the next queued archive once this one is fully handled.
-    struct Next(HWND);
-    impl Drop for Next {
-        fn drop(&mut self) {
-            if with_app(|a| a.job.is_some()) {
-                return; // a retry (password) is running
+        JobState::Running { purpose: Purpose::Folder(_), .. } => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SHELL);
             }
-            match with_app(|a| a.queue.pop_front()) {
-                Some(j) => start_extract(self.0, j),
-                None => {
-                    // "Cerrar al terminar": everything is done.
-                    if with_app(|a| std::mem::take(&mut a.close_when_done)) {
-                        let _ = unsafe { PostMessageW(Some(self.0), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                    } else if with_app(|a| a.fs.is_some()) {
-                        reload(self.0);
-                    }
-                }
-            }
+            drag::shell_refresh(&done.dest);
         }
+        _ => {}
     }
-    let _next = Next(hwnd);
-    timing::mark("extract", &format!("{} in {secs:.2} s", dest.display()));
-    if with_app(|a| std::mem::take(&mut a.close_pending)) {
+    timing::mark("extract", &format!("{} in {:.2} s", done.dest.display(), done.secs));
+    if with_app(|a| a.closing == Closing::Cancelled) {
         // "Cancelar y cerrar": offer to remove what was extracted, then go.
-        if matches!(result, Err(Error::Cancelled)) && job.open_after.is_none() {
-            job::offer_undo(hwnd, partial.as_ref(), &dest);
+        // The archives that were waiting are not extracted.
+        with_app(|a| a.queue.clear());
+        if let (Err(why @ Error::Cancelled), None) = (&done.result, &done.job.open_after) {
+            job::offer_undo(hwnd, why, done.partial.as_ref(), &done.dest);
         }
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        return;
+    } else if let Some(retry) = show_result(hwnd, done) {
+        return start_extract(hwnd, retry);
     }
+    next_job(hwnd);
+}
+
+/// Starts the next archive in the queue. With none left, closes the window
+/// if that was asked, or shows what is new in the folder.
+fn next_job(hwnd: HWND) {
+    if with_app(|a| a.job.busy()) {
+        return; // one started while a message was open
+    }
+    match with_app(|a| a.queue.pop_front()) {
+        Some(job) => start_extract(hwnd, job),
+        None => {
+            if !close_if_asked(hwnd) && with_app(|a| a.fs.is_some()) {
+                reload(hwnd);
+            }
+        }
+    }
+}
+
+/// Tells how an extraction ended. Returns the job again if the user has
+/// typed another password for it.
+fn show_result(hwnd: HWND, done: ExtractDone) -> Option<ExtractJob> {
+    let ExtractDone { job, dest, result, partial, secs } = done;
     match result {
         Ok(report) => {
-            let summary = with_app(|a| a.shown.2.clone());
-            match &job.open_after {
-                Some(target) if report.files > 0 && target.is_file() => {
-                    // Remember which entry it is, so saving it can update
-                    // the archive.
-                    let entry = with_app(|a| {
-                        let arc = a.archive.as_ref().filter(|l| l.path == job.archive)?;
-                        let id = *job.ids.as_ref()?.first()?;
-                        arc.reader.entries().get(id as usize).map(|e| e.path.to_string())
-                    });
-                    temp::track(target, &job.archive, &entry.unwrap_or_default());
-                    set_status(&strings::opened(&file_name(target)), &summary);
-                    shell_open(hwnd, target, job.open_with);
-                }
-                Some(_) => refresh_status(),
-                None => {
-                    let text = strings::extracted(report.files, report.bytes, secs, &dest.display().to_string());
-                    set_status(&text, &summary);
-                }
-            }
-            dialogs::show_blocked(hwnd, &report);
+            show_extracted(hwnd, &job, &dest, &report, secs);
+            remember_password(&job);
         }
-        Err(Error::Cancelled) => {
-            with_app(|a| {
-                a.queue.clear();
-                a.close_when_done = false;
-            });
-            let summary = with_app(|a| a.shown.2.clone());
-            set_status(t::EXTRACT_CANCELLED, &summary);
-            // Files opened from the archive go to the temporary folder.
-            if job.open_after.is_none() && job::offer_undo(hwnd, partial.as_ref(), &dest) {
-                set_status(t::UNDO_DONE, &summary);
-                drag::shell_refresh(&dest);
-            }
-        }
-        Err(e @ (Error::PasswordRequired | Error::WrongPassword)) => {
-            let wrong = matches!(e, Error::WrongPassword) || job.password.is_some();
-            refresh_status();
-            if let Some(pw) = dialogs::ask_password(hwnd, &file_name(&job.archive), wrong) {
-                with_app(|a| {
-                    if let Some(arc) = a.archive.as_mut() {
-                        arc.password = Some(pw.clone());
-                    }
-                });
-                job.password = Some(pw);
-                job.verify = true;
-                start_extract(hwnd, job);
-            }
-            return;
-        }
+        Err(e @ (Error::PasswordRequired | Error::WrongPassword)) => return ask_again(hwnd, job, &e),
         Err(e) => {
-            refresh_status();
-            let text = format!("{}\n\n{}", file_name(&job.archive), strings::error_message(&e));
-            dialogs::message(hwnd, t::EXTRACT_ERROR_TITLE, &text, MB_ICONERROR);
-            return;
+            show_interrupted(hwnd, &job, &dest, partial.as_ref(), &e);
+            if matches!(e, Error::Cancelled) && partial.is_some() {
+                // It got past the password check.
+                remember_password(&job);
+            }
         }
     }
-    // Remember a password that worked for the next extraction.
-    if let Some(pw) = job.password {
-        with_app(|a| {
-            if let Some(arc) = a.archive.as_mut() {
-                arc.password.get_or_insert(pw);
-            }
-        });
+    None
+}
+
+/// The extraction worked: says so, or opens the file it was for.
+fn show_extracted(hwnd: HWND, job: &ExtractJob, dest: &Path, report: &ExtractReport, secs: f64) {
+    let summary = with_app(|a| a.shown.2.clone());
+    match &job.open_after {
+        Some(target) if report.files > 0 && target.is_file() => {
+            // Remember which entry it is, so saving it can update the
+            // archive.
+            let entry = with_app(|a| {
+                let arc = a.archive.as_ref().filter(|l| l.path == job.archive)?;
+                let id = *job.ids.as_ref()?.first()?;
+                arc.reader.entries().get(id as usize).map(|e| e.path.to_string())
+            });
+            temp::track(target, &job.archive, &entry.unwrap_or_default());
+            set_status(&strings::opened(&file_name(target)), &summary);
+            shell_open(hwnd, target, job.open_with);
+        }
+        Some(_) => refresh_status(),
+        None => set_status(&strings::extracted(report.files, report.bytes, secs, &dest.display().to_string()), &summary),
     }
+    dialogs::show_blocked(hwnd, report);
+}
+
+/// It was cancelled or failed (`why`): says so and offers to remove what it
+/// left in the user's folder.
+fn show_interrupted(hwnd: HWND, job: &ExtractJob, dest: &Path, partial: Option<&ExtractReport>, why: &Error) {
+    let summary = with_app(|a| a.shown.2.clone());
+    let cancelled = matches!(why, Error::Cancelled);
+    if cancelled {
+        with_app(|a| {
+            a.queue.clear();
+            a.closing = Closing::No;
+        });
+        set_status(t::EXTRACT_CANCELLED, &summary);
+    } else {
+        refresh_status();
+        let text = format!("{}\n\n{}", file_name(&job.archive), strings::error_message(why));
+        dialogs::message(hwnd, t::EXTRACT_ERROR_TITLE, &text, MB_ICONERROR);
+    }
+    // Files opened from the archive are in the temporary folder.
+    if job.open_after.is_none() && job::offer_undo(hwnd, why, partial, dest) {
+        set_status(if cancelled { t::UNDO_DONE } else { t::UNDO_DONE_ERROR }, &summary);
+        drag::shell_refresh(dest);
+    }
+}
+
+/// The password was missing or wrong: asks for it. Returns the job with the
+/// new one.
+fn ask_again(hwnd: HWND, mut job: ExtractJob, why: &Error) -> Option<ExtractJob> {
+    let wrong = matches!(why, Error::WrongPassword) || job.password.is_some();
+    refresh_status();
+    job.password = Some(dialogs::ask_password(hwnd, &file_name(&job.archive), wrong)?);
+    job.verify = true;
+    Some(job)
+}
+
+/// Keeps a password that worked, for the next extraction from the archive.
+fn remember_password(job: &ExtractJob) {
+    let Some(pw) = &job.password else { return };
+    with_app(|a| {
+        if let Some(arc) = a.archive.as_mut().filter(|l| l.path == job.archive) {
+            arc.password = Some(pw.clone());
+        }
+    });
 }
 
 /// Puts the normal folder / filter text back in the status bar.
@@ -2414,7 +2511,7 @@ fn fs_context_menu(hwnd: HWND, pt: POINT) {
         if rows.is_empty() { Vec::new() } else { fs_selection() }
     };
     let archives: Vec<PathBuf> = sel.iter().filter(|s| s.2).map(|s| s.0.clone()).collect();
-    let busy = with_app(|a| a.job.is_some());
+    let busy = with_app(|a| a.job.busy());
     unsafe {
         let menu = CreatePopupMenu().unwrap_or_default();
         let add = |id: u32, text: &str, enabled: bool| {
@@ -2502,7 +2599,7 @@ fn fs_context_menu(hwnd: HWND, pt: POINT) {
 /// again afterwards so the new archive shows up.
 fn fs_compress(hwnd: HWND, inputs: Vec<PathBuf>, format: Option<kibotos_core::CreateFormat>) {
     use crate::compress;
-    if inputs.is_empty() || with_app(|a| a.job.is_some()) {
+    if inputs.is_empty() || with_app(|a| a.job.busy()) {
         return;
     }
     ensure_com();
@@ -2527,7 +2624,7 @@ fn fs_compress(hwnd: HWND, inputs: Vec<PathBuf>, format: Option<kibotos_core::Cr
 /// the Explorer context menu does.
 fn fs_extract(hwnd: HWND, archives: Vec<PathBuf>, mode: crate::cli::Mode) {
     use crate::cli::Mode;
-    if archives.is_empty() || with_app(|a| a.job.is_some()) {
+    if archives.is_empty() || with_app(|a| a.job.busy()) {
         return;
     }
     let chosen = if mode == Mode::Dialog {
@@ -2550,16 +2647,7 @@ fn fs_extract(hwnd: HWND, archives: Vec<PathBuf>, mode: crate::cli::Mode) {
                 (None, Mode::Here) => Dest::Smart { parent, folder_name: name },
                 (None, _) => Dest::Folder(parent.join(name)),
             };
-            ExtractJob {
-                archive,
-                password: None,
-                ids: None,
-                bases: Vec::new(),
-                dest,
-                verify: true,
-                open_after: None,
-                open_with: false,
-            }
+            ExtractJob::new(archive, dest)
         })
         .collect();
     let first = jobs.pop_front();
@@ -2597,11 +2685,12 @@ fn show_in_explorer(hwnd: HWND, path: &Path, kind: fsview::Kind) {
         return shell_open(hwnd, path, false);
     }
     ensure_com();
+    let explorer = HSTRING::from(crate::system::windows_dir().join("explorer.exe").as_os_str());
     let args = HSTRING::from(format!("/select,\"{}\"", path.display()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         hwnd,
-        lpFile: w!("explorer.exe"),
+        lpFile: PCWSTR(explorer.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()

@@ -75,9 +75,11 @@ pub mod es {
     pub const CLOSE_WHEN_DONE: &str = "Cerrar al &terminar";
     pub const CANCEL_AND_CLOSE: &str = "&Cancelar y cerrar";
     pub const UNDO_TITLE: &str = "Extracción cancelada";
+    pub const UNDO_TITLE_ERROR: &str = "Extracción interrumpida";
     pub const UNDO_DELETE: &str = "&Borrar lo extraído";
     pub const UNDO_KEEP: &str = "&Conservar";
     pub const UNDO_DONE: &str = "Extracción cancelada; se borró lo extraído.";
+    pub const UNDO_DONE_ERROR: &str = "La extracción falló; se borró lo extraído.";
     pub const SHUTDOWN_REASON: &str = "Kibotós está trabajando con un archivo comprimido. Espera a que termine o cancélalo para no dejar archivos a medias.";
     pub const PAUSE: &str = "&Pausar";
     pub const RESUME: &str = "&Reanudar";
@@ -248,6 +250,7 @@ pub mod es {
     pub const REASON_TRAVERSAL: &str = "sale de la carpeta (..)";
     pub const REASON_ABSOLUTE: &str = "ruta absoluta";
     pub const REASON_RESERVED: &str = "nombre reservado de Windows";
+    pub const REASON_TOO_LONG: &str = "nombre o ruta demasiado larga para Windows";
     pub const REASON_EMPTY: &str = "nombre vacío";
     pub const REASON_LINK: &str = "enlace simbólico";
 
@@ -272,7 +275,7 @@ pub fn number(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push('.');
         }
         out.push(c);
@@ -459,6 +462,7 @@ pub fn blocked_reason(r: &kibotos_core::SkipReason) -> &'static str {
         SkipReason::Unsafe(UnsafeReason::Absolute) => t::REASON_ABSOLUTE,
         SkipReason::Unsafe(UnsafeReason::ReservedName) => t::REASON_RESERVED,
         SkipReason::Unsafe(UnsafeReason::Empty) => t::REASON_EMPTY,
+        SkipReason::Unsafe(UnsafeReason::TooLong) => t::REASON_TOO_LONG,
         SkipReason::Link => t::REASON_LINK,
         SkipReason::Exists => "",
     }
@@ -542,8 +546,9 @@ pub fn close_busy_main(archive: &str) -> String {
     format!("Se está extrayendo «{archive}».")
 }
 
-pub fn undo_main(files: usize) -> String {
-    if files == 1 { "Se extrajo 1 archivo antes de cancelar".into() } else { format!("Se extrajeron {} archivos antes de cancelar", number(files as u64)) }
+pub fn undo_main(files: usize, cancelled: bool) -> String {
+    let before = if cancelled { "antes de cancelar" } else { "antes del error" };
+    if files == 1 { format!("Se extrajo 1 archivo {before}") } else { format!("Se extrajeron {} archivos {before}", number(files as u64)) }
 }
 
 pub fn undo_text(dest: &str) -> String {

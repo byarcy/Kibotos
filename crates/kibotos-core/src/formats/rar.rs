@@ -56,6 +56,9 @@ mod ffi {
     pub const RAR_SKIP: c_int = 0;
     pub const RAR_TEST: c_int = 1;
     pub const RAR_VOL_ASK: isize = 0;
+    /// Size of an entry whose real size was not known when it was packed
+    /// (from standard input).
+    pub const UNKNOWN_SIZE: u64 = 0x7FFF_FFFF_7FFF_FFFF;
     pub const RAR_HASH_CRC32: c_uint = 1;
 
     pub const RHDF_ENCRYPTED: c_uint = 0x04;
@@ -149,6 +152,7 @@ pub struct RarBackend {
     path_w: Vec<u16>,
     entries: Vec<Entry>,
     password: Option<String>,
+    /// Size of the archive, all its volumes included.
     len: u64,
 }
 
@@ -157,9 +161,14 @@ pub struct RarBackend {
 struct CallbackState {
     password: Option<Vec<u16>>,
     missing_volume: Option<String>,
+    /// Size of the volumes opened after the first one.
+    more_volumes: u64,
     /// Points to a `&mut dyn FnMut(&[u8]) -> bool` during RARProcessFileW.
     on_data: *mut c_void,
 }
+
+/// Longest volume path read from unRAR, in UTF-16 units.
+const MAX_VOLUME_NAME: usize = 32 * 1024;
 
 type DataFn<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
 
@@ -174,9 +183,12 @@ extern "system" fn callback(msg: u32, user: isize, p1: isize, p2: isize) -> c_in
         ffi::UCM_CHANGEVOLUMEW => {
             if p2 == ffi::RAR_VOL_ASK {
                 // The next volume does not exist. Record its name and stop.
-                st.missing_volume = Some(unsafe { wide_to_string(p1 as *const u16, 2048) });
+                st.missing_volume = Some(unsafe { wide_to_string(p1 as *const u16, MAX_VOLUME_NAME) });
                 -1
             } else {
+                // The next volume was opened.
+                let name = unsafe { wide_to_string(p1 as *const u16, MAX_VOLUME_NAME) };
+                st.more_volumes += std::fs::metadata(name).map_or(0, |m| m.len());
                 1
             }
         }
@@ -253,12 +265,14 @@ fn map_code(code: c_int, encrypted: bool, st: &CallbackState) -> Error {
 }
 
 impl RarBackend {
-    pub fn open(path: &Path, password: Option<&str>) -> Result<RarBackend> {
+    pub fn open(path: &Path, password: Option<&str>, ctl: &Control) -> Result<RarBackend> {
         let len = std::fs::metadata(path)?.len();
         let mut path_w: Vec<u16> = path.as_os_str().encode_wide().collect();
         path_w.push(0);
         let mut b = RarBackend { path_w, entries: Vec::new(), password: password.map(str::to_owned), len };
-        b.entries = b.list()?;
+        let (entries, more_volumes) = b.list(ctl)?;
+        b.entries = entries;
+        b.len += more_volumes;
         Ok(b)
     }
 
@@ -266,6 +280,7 @@ impl RarBackend {
         Box::new(CallbackState {
             password: self.password.as_ref().map(|p| p.encode_utf16().collect()),
             missing_volume: None,
+            more_volumes: 0,
             on_data: ptr::null_mut(),
         })
     }
@@ -298,13 +313,15 @@ impl RarBackend {
         Ok(Handle(h))
     }
 
-    fn list(&self) -> Result<Vec<Entry>> {
+    /// The entries, and the size of the volumes after the first one.
+    fn list(&self, ctl: &Control) -> Result<(Vec<Entry>, u64)> {
         let mut st = self.state();
         let stp: *mut CallbackState = &mut *st;
         let h = self.open_handle(ffi::RAR_OM_LIST, stp)?;
         let mut hd = ffi::new_header();
         let mut entries = Vec::new();
         loop {
+            ctl.check()?;
             let r = unsafe { ffi::RARReadHeaderEx(h.0, &mut *hd) };
             if r == ffi::ERAR_END_ARCHIVE {
                 break;
@@ -319,7 +336,7 @@ impl RarBackend {
             }
         }
         drop(h);
-        Ok(entries)
+        Ok((entries, unsafe { (*stp).more_volumes }))
     }
 }
 
@@ -335,7 +352,7 @@ fn convert(id: usize, hd: &ffi::HeaderDataEx) -> Entry {
     let name = wide_field(&name_w);
     let mut e = Entry::new(id, &name, kind);
     if kind != EntryKind::Dir {
-        e.size = Some(((hd.unp_size_high as u64) << 32) | hd.unp_size as u64);
+        e.size = Some(((hd.unp_size_high as u64) << 32) | hd.unp_size as u64).filter(|&s| s != ffi::UNKNOWN_SIZE);
         e.packed = Some(((hd.pack_size_high as u64) << 32) | hd.pack_size as u64);
         if hd.hash_type == ffi::RAR_HASH_CRC32 || hd.file_crc != 0 {
             e.crc = Some(hd.file_crc);

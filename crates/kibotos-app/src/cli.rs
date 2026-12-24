@@ -292,16 +292,7 @@ fn extract_one(target: HWND, mode: Mode, archive: &Path) -> i32 {
 
     let mut password: Option<String> = None;
     loop {
-        let job = ExtractJob {
-            archive: archive.to_path_buf(),
-            password: password.clone(),
-            ids: None,
-            bases: Vec::new(),
-            dest: dest.clone(),
-            verify: true,
-            open_after: None,
-            open_with: false,
-        };
+        let job = ExtractJob { password: password.clone(), ..ExtractJob::new(archive.to_path_buf(), dest.clone()) };
         let ctl = Arc::new(Control::new());
         let title = format!("{} {name}", t::PROGRESS_EXTRACTING);
         let heading = format!("{name}  →  {}", dest.shown().display());
@@ -316,8 +307,8 @@ fn extract_one(target: HWND, mode: Mode, archive: &Path) -> i32 {
                 dialogs::show_blocked(HWND::default(), &report);
                 return OK;
             }
-            Err(Error::Cancelled) => {
-                job::offer_undo(HWND::default(), done.partial.as_ref(), &done.dest);
+            Err(why @ Error::Cancelled) => {
+                job::offer_undo(HWND::default(), &why, done.partial.as_ref(), &done.dest);
                 crate::drag::shell_refresh(&done.dest);
                 return CANCELLED;
             }
@@ -331,6 +322,8 @@ fn extract_one(target: HWND, mode: Mode, archive: &Path) -> i32 {
             Err(e) => {
                 let text = format!("{name}\n\n{}", strings::error_message(&e));
                 dialogs::message(HWND::default(), t::EXTRACT_ERROR_TITLE, &text, MB_ICONERROR);
+                job::offer_undo(HWND::default(), &e, done.partial.as_ref(), &done.dest);
+                crate::drag::shell_refresh(&done.dest);
                 return FAILED;
             }
         }

@@ -635,14 +635,18 @@ fn progress_is_reported() {
 
 #[cfg(windows)]
 #[test]
-fn mark_of_the_web_reaches_risky_files() {
-    use kibotos_core::zone::{self, Zone, ZonePolicy};
+fn mark_of_the_web_reaches_every_file() {
+    use kibotos_core::zone::{self, Zone};
     let dir = TempDir::new().unwrap();
     let p = dir.path().join("descargado.zip");
     let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
-    let o = zip::write::SimpleFileOptions::default();
-    // A small file (writer pool), a large one (streamed) and a harmless one.
-    for (name, len) in [("setup.exe", 10), ("grande.docm", 400_000), ("leeme.txt", 10)] {
+    let when = zip::DateTime::from_date_and_time(2020, 5, 17, 10, 20, 30).unwrap();
+    let o = zip::write::SimpleFileOptions::default().last_modified_time(when);
+    // Small files go through the writer threads and large ones are streamed.
+    // None is left out for its type: a Python module or a script library
+    // next to a program is as dangerous as the program.
+    let names = [("setup.exe", 10), ("grande.docm", 400_000), ("leeme.txt", 10), ("modulo.py", 10), ("sin-extension", 400_000)];
+    for (name, len) in names {
         z.start_file(name, o).unwrap();
         z.write_all(&noise(len)).unwrap();
     }
@@ -653,12 +657,21 @@ fn mark_of_the_web_reaches_risky_files() {
 
     let mark = zone::read(&p).expect("archive has a mark");
     let dest = dir.path().join("out");
-    let mut sink = DiskSink::new(&dest).zone(Some(Zone { data: mark, policy: ZonePolicy::Risky }));
+    let mut sink = DiskSink::new(&dest).zone(Some(Zone { data: mark.clone() }));
     open(&p).extract_all(&mut sink, &Control::new()).unwrap();
     sink.close().unwrap();
-    assert!(zone::read(&dest.join("setup.exe")).is_some());
-    assert!(zone::read(&dest.join("grande.docm")).is_some());
-    assert!(zone::read(&dest.join("leeme.txt")).is_none());
+    let plain = dir.path().join("unmarked");
+    let mut sink = DiskSink::new(&plain);
+    open(&p).extract_all(&mut sink, &Control::new()).unwrap();
+    sink.close().unwrap();
+    let date = |p: PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+    for (name, len) in names {
+        let file = dest.join(name);
+        assert_eq!(zone::read(&file).as_ref(), Some(&mark), "{name}");
+        assert_eq!(std::fs::read(&file).unwrap(), noise(len), "{name}");
+        // Writing the mark must not change the date of the file.
+        assert_eq!(date(file), date(plain.join(name)), "{name}");
+    }
 }
 
 /// Splits `data` into `name.001`, `name.002`, ... of `size` bytes.

@@ -7,19 +7,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kibotos_core::{Codec, CreateFormat, CreateOptions, CreateReport, Error, Level};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DeleteObject, HGDIOBJ};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, w};
 
-use crate::dialogs::{self, centered, message_font, scale};
+use crate::popup::{self, Popup};
 use crate::strings::{self, t};
-use crate::integrate;
+use crate::{dialogs, integrate};
 
 /// Formats offered, in menu order.
 pub const FORMATS: [(CreateFormat, &str); 7] = [
@@ -316,149 +313,79 @@ extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+/// Fills a drop-down list and selects one of its rows.
+fn fill<'a>(combo: HWND, labels: impl Iterator<Item = &'a str>, selected: usize) {
+    unsafe {
+        for label in labels {
+            let label = HSTRING::from(label);
+            SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize)));
+        }
+        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None);
+    }
+}
+
+/// Adds the controls of the dialog, with `name` as the file to create.
+fn add_controls(p: &Popup, name: &str, format: CreateFormat, level: Level) {
+    let s = |v| p.px(v);
+    let cw = p.inner_width;
+    let (m, lw) = (s(12), s(110)); // margin, width of the labels
+    let (left, fw) = (m + lw, cw - lw - 2 * m); // of the fields
+    let label = |text, x, y, w| p.add(popup::LABEL, text, 0, (x, y, w, s(20)), 0);
+    let field = popup::ES_AUTOHSCROLL | popup::TAB;
+    let list = popup::CBS_DROPDOWNLIST | WS_VSCROLL.0 | popup::TAB;
+
+    label(t::COMPRESS_FILE, m, s(16), lw);
+    p.add(popup::EDIT, name, field, (left, s(12), fw - s(104), s(24)), ID_NAME);
+    p.add(popup::BUTTON, t::COMPRESS_BROWSE, popup::TAB, (cw - m - s(96), s(11), s(96), s(26)), ID_BROWSE);
+
+    label(t::COMPRESS_FORMAT, m, s(56), lw);
+    let formats = p.add(popup::COMBO, "", list, (left, s(52), s(140), s(200)), ID_FORMAT);
+    fill(formats, FORMATS.iter().map(|f| f.1), FORMATS.iter().position(|(f, _)| *f == format).unwrap_or(0));
+    label(t::COMPRESS_LEVEL, left + s(160), s(56), s(60));
+    let levels = p.add(popup::COMBO, "", list, (left + s(220), s(52), fw - s(220), s(200)), ID_LEVEL);
+    fill(levels, LEVELS.iter().map(|l| l.1), LEVELS.iter().position(|(l, _)| *l == level).unwrap_or(2));
+
+    label(t::COMPRESS_PASSWORD, m, s(100), lw);
+    p.add(popup::EDIT, "", popup::ES_PASSWORD | field, (left, s(96), fw, s(24)), ID_PW);
+    label(t::COMPRESS_PASSWORD2, m, s(134), lw);
+    p.add(popup::EDIT, "", popup::ES_PASSWORD | field, (left, s(130), fw, s(24)), ID_PW2);
+    let names = p.add(popup::BUTTON, t::COMPRESS_ENCRYPT_NAMES, popup::BS_AUTOCHECKBOX | popup::TAB, (left, s(162), fw, s(22)), ID_NAMES);
+    unsafe {
+        SendMessageW(names, BM_SETCHECK, Some(WPARAM(1)), None);
+    }
+    p.add(popup::LABEL, "", 0, (m, s(194), cw - 2 * m, s(44)), ID_NOTE);
+
+    let (bw, by) = (s(100), s(HEIGHT) - s(84));
+    p.add(popup::BUTTON, t::COMPRESS_OK, popup::BS_DEFPUSHBUTTON | popup::TAB, (cw - 2 * bw - s(20), by, bw, s(28)), IDOK_);
+    p.add(popup::BUTTON, t::CANCEL, popup::TAB, (cw - bw - m, by, bw, s(28)), IDCANCEL_);
+}
+
+const HEIGHT: i32 = 330;
+
 /// The "Comprimir" dialog. `None` if cancelled.
 pub fn ask(owner: HWND, inputs: &[PathBuf]) -> Option<Request> {
     let (format, level) = remembered();
     let folder = inputs.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
     let initial = default_output(inputs, format);
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("KibotosCompress");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(dialog_proc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: crate::app_icon(false),
-            hIconSm: crate::app_icon(true),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as _),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
+    let beside = initial.parent() == Some(folder.as_path());
+    let shown = if beside { file_name(&initial) } else { initial.display().to_string() };
+    DIALOG.with(|d| *d.borrow_mut() = Dialog { folder, result: None, done: false });
 
-        let dpi = if owner.is_invalid() { windows::Win32::UI::HiDpi::GetDpiForSystem().max(96) } else { GetDpiForWindow(owner).max(96) };
-        let s = |v| scale(v, dpi);
-        let (w, h) = (s(540), s(330));
-        let (x, y) = centered(owner, w, h);
-        let ex = if owner.is_invalid() { WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW } else { WS_EX_DLGMODALFRAME };
-        let title = format!("{} — {}", t::COMPRESS_TITLE, base_name(inputs));
-        let dlg = CreateWindowExW(
-            ex | WS_EX_CONTROLPARENT,
-            class,
-            &HSTRING::from(title),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            x,
-            y,
-            w,
-            h,
-            if owner.is_invalid() { None } else { Some(owner) },
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?;
-        DIALOG.with(|d| *d.borrow_mut() = Dialog { folder: folder.clone(), result: None, done: false });
-        let font = message_font(dpi);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(dlg, &mut rc);
-        let cw = rc.right;
-        let mk = |class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, x, y, w, h, id: i32| {
-            let hw = CreateWindowExW(
-                ex,
-                class,
-                &HSTRING::from(text),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                x,
-                y,
-                w,
-                h,
-                Some(dlg),
-                Some(HMENU(id as _)),
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap_or_default();
-            SendMessageW(hw, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            hw
-        };
-        const ES_AUTOHSCROLL: u32 = 0x80;
-        const ES_PASSWORD: u32 = 0x20;
-        const CBS_DROPDOWNLIST: u32 = 3;
-        const BS_AUTOCHECKBOX: u32 = 3;
-        const BS_DEFPUSHBUTTON: u32 = 1;
-        let tab = WS_TABSTOP.0;
-        let none = WINDOW_EX_STYLE(0);
-        let (m, lw) = (s(12), s(110));
-        let fw = cw - m - lw - m;
-
-        mk(w!("STATIC"), t::COMPRESS_FILE, 0, none, m, s(16), lw, s(20), 0);
-        let shown = if initial.parent() == Some(folder.as_path()) { file_name(&initial) } else { initial.display().to_string() };
-        let name = mk(w!("EDIT"), &shown, ES_AUTOHSCROLL | tab, WS_EX_CLIENTEDGE, m + lw, s(12), fw - s(104), s(24), ID_NAME);
-        mk(w!("BUTTON"), t::COMPRESS_BROWSE, tab, none, cw - m - s(96), s(11), s(96), s(26), ID_BROWSE);
-
-        mk(w!("STATIC"), t::COMPRESS_FORMAT, 0, none, m, s(56), lw, s(20), 0);
-        let fcombo = mk(w!("COMBOBOX"), "", CBS_DROPDOWNLIST | WS_VSCROLL.0 | tab, none, m + lw, s(52), s(140), s(200), ID_FORMAT);
-        mk(w!("STATIC"), t::COMPRESS_LEVEL, 0, none, m + lw + s(160), s(56), s(60), s(20), 0);
-        let lcombo = mk(w!("COMBOBOX"), "", CBS_DROPDOWNLIST | WS_VSCROLL.0 | tab, none, m + lw + s(220), s(52), fw - s(220), s(200), ID_LEVEL);
-        for (_, label) in FORMATS {
-            let wl = HSTRING::from(label);
-            SendMessageW(fcombo, CB_ADDSTRING, None, Some(LPARAM(wl.as_ptr() as isize)));
-        }
-        for (_, label) in LEVELS {
-            let wl = HSTRING::from(label);
-            SendMessageW(lcombo, CB_ADDSTRING, None, Some(LPARAM(wl.as_ptr() as isize)));
-        }
-        let fi = FORMATS.iter().position(|(f, _)| *f == format).unwrap_or(0);
-        let li = LEVELS.iter().position(|(l, _)| *l == level).unwrap_or(2);
-        SendMessageW(fcombo, CB_SETCURSEL, Some(WPARAM(fi)), None);
-        SendMessageW(lcombo, CB_SETCURSEL, Some(WPARAM(li)), None);
-
-        mk(w!("STATIC"), t::COMPRESS_PASSWORD, 0, none, m, s(100), lw, s(20), 0);
-        mk(w!("EDIT"), "", ES_PASSWORD | ES_AUTOHSCROLL | tab, WS_EX_CLIENTEDGE, m + lw, s(96), fw, s(24), ID_PW);
-        mk(w!("STATIC"), t::COMPRESS_PASSWORD2, 0, none, m, s(134), lw, s(20), 0);
-        mk(w!("EDIT"), "", ES_PASSWORD | ES_AUTOHSCROLL | tab, WS_EX_CLIENTEDGE, m + lw, s(130), fw, s(24), ID_PW2);
-        let names = mk(w!("BUTTON"), t::COMPRESS_ENCRYPT_NAMES, BS_AUTOCHECKBOX | tab, none, m + lw, s(162), fw, s(22), ID_NAMES);
-        SendMessageW(names, BM_SETCHECK, Some(WPARAM(1)), None);
-        mk(w!("STATIC"), "", 0, none, m, s(194), cw - 2 * m, s(44), ID_NOTE);
-
-        let bw = s(100);
-        let by = h - s(84);
-        mk(w!("BUTTON"), t::COMPRESS_OK, BS_DEFPUSHBUTTON | tab, none, cw - 2 * bw - s(20), by, bw, s(28), IDOK_);
-        mk(w!("BUTTON"), t::CANCEL, tab, none, cw - bw - m, by, bw, s(28), IDCANCEL_);
-        refresh(dlg);
-
-        if !owner.is_invalid() {
-            let _ = EnableWindow(owner, false);
-        }
-        let _ = ShowWindow(dlg, SW_SHOW);
-        let _ = SetForegroundWindow(dlg);
-        let _ = SetFocus(Some(name));
+    let kind = popup::Kind { class: w!("KibotosCompress"), proc: dialog_proc, width: 540, height: HEIGHT };
+    let p = Popup::new(owner, &kind, &format!("{} — {}", t::COMPRESS_TITLE, base_name(inputs)))?;
+    add_controls(&p, &shown, format, level);
+    refresh(p.hwnd);
+    let name = item(p.hwnd, ID_NAME);
+    if beside {
         // Select the name without the extension, ready to be typed over.
-        let stem_len = file_name(&initial).len() - format.extension().len() - 1;
-        if shown == file_name(&initial) {
-            const EM_SETSEL: u32 = 0x00B1;
-            SendMessageW(name, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(shown[..stem_len].encode_utf16().count() as isize)));
+        let stem = &shown[..shown.len() - format.extension().len() - 1];
+        const EM_SETSEL: u32 = 0x00B1;
+        unsafe {
+            SendMessageW(name, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem.encode_utf16().count() as isize)));
         }
-
-        let mut msg = MSG::default();
-        while !DIALOG.with(|d| d.borrow().done) {
-            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            if !IsDialogMessageW(dlg, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        if !owner.is_invalid() {
-            let _ = EnableWindow(owner, true);
-        }
-        let _ = DestroyWindow(dlg);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        DIALOG.with(|d| d.borrow_mut().result.take())
     }
+    p.run_modal(name, || DIALOG.with(|d| d.borrow().done));
+    DIALOG.with(|d| d.borrow_mut().result.take())
 }
 
 // --------------------------------------------------------------- run

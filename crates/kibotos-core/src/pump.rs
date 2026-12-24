@@ -137,6 +137,14 @@ impl<'c> Pump<'c> {
     /// Push model, step 3: finishes or aborts the entry depending on `outcome`.
     /// The writer returned by `begin` must already be dropped.
     pub fn end(&mut self, entry: &Entry, sink: &mut dyn ExtractSink, outcome: Result<()>) -> Result<()> {
+        // Some decoders report a cut archive as a normal end of data: the
+        // file would be left short without a word.
+        let outcome = outcome.and_then(|()| match entry.size {
+            Some(size) if self.entry_written < size => {
+                Err(Error::Corrupt(format!("{}: {} of {size} bytes", entry.path, self.entry_written)))
+            }
+            _ => Ok(()),
+        });
         match outcome.and_then(|()| sink.finish(entry)) {
             Ok(()) => {
                 self.ctl.add_entry();

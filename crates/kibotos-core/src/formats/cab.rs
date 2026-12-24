@@ -9,6 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::open_file;
+use crate::bytes::{u16_at, u32_at};
 use crate::pump::{Pump, Selection};
 use crate::{ArchiveReader, Control, Entry, EntryId, EntryKind, Error, ExtractSink, Format, Result, Timestamp};
 
@@ -59,15 +60,6 @@ fn bad(msg: &str) -> Error {
     Error::Corrupt(format!("cabinet: {msg}"))
 }
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-
-/// Reads a NUL-terminated string of at most 256 bytes.
 fn read_cstr<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut b = [0u8];

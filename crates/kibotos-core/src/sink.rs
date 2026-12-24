@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -95,23 +95,54 @@ const SMALL_FILE: u64 = 256 * 1024;
 /// threads * QUEUE * SMALL_FILE).
 const QUEUE: usize = 32;
 
+/// How a file gets to its final name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    /// Nothing had that name.
+    New,
+    /// A file that was there before the extraction is being replaced: it
+    /// stays intact until the new one is complete.
+    Replaces,
+    /// The archive holds this path more than once: the last one stays.
+    Repeats,
+}
+
 enum Current {
     None,
     /// A large file: written under a temporary name next to its target,
     /// renamed when complete.
-    File { target: PathBuf, part: PathBuf, w: BufWriter<File> },
-    Memory(PathBuf, Vec<u8>),
+    File { path: PathBuf, target: Target, part: PathBuf, w: BufWriter<File> },
+    Memory { path: PathBuf, target: Target, data: Vec<u8> },
 }
 
-/// The temporary name a large file is written under: `name.kibotos-part`.
+/// The temporary name a file is written under: `name.kibotos-part`.
 /// If the process is killed mid-file (power cut, forced shutdown), what is
 /// left is clearly unfinished instead of a truncated file under its real
 /// name; an existing file being replaced stays intact until the new one is
 /// complete.
-fn part_path(target: &Path) -> PathBuf {
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(".kibotos-part");
-    target.with_file_name(name)
+pub(crate) fn part_path(target: &Path) -> PathBuf {
+    const SUFFIX: &str = ".kibotos-part";
+    let name = target.file_name().unwrap_or_default();
+    let mut part = name.to_os_string();
+    let units = name.to_string_lossy().encode_utf16().count();
+    if units + SUFFIX.len() > crate::safety::MAX_NAME {
+        // The name is almost as long as Windows allows: shorten it.
+        let short: String = name.to_string_lossy().chars().take(100).collect();
+        part = format!("{short}~{units}").into();
+    }
+    part.push(SUFFIX);
+    target.with_file_name(part)
+}
+
+/// Creates a file that already carries the mark, so its content never
+/// exists without it.
+fn create_marked(path: &Path, zone: Option<&Zone>) -> io::Result<File> {
+    let file = File::create(path)?;
+    if let Some(z) = zone {
+        // FAT32 and some network shares cannot store it.
+        let _ = z.apply(path);
+    }
+    Ok(file)
 }
 
 /// Writes entries below a destination folder, after validating each path.
@@ -134,6 +165,11 @@ pub struct DiskSink {
     /// Folders this sink created: they started empty, so files written into
     /// them cannot overwrite anything and need no existence check.
     fresh: HashSet<PathBuf>,
+    /// Files written so far: the hash of the path on disk, ignoring case,
+    /// and the hash of the path in the archive. Two entries can end up on
+    /// the same file, and the second must not silently destroy the first.
+    written: HashMap<u64, u64>,
+    hasher: RandomState,
     current: Current,
     pool: Option<WriterPool>,
     threads: usize,
@@ -151,6 +187,8 @@ impl DiskSink {
             on_conflict: None,
             created: HashSet::new(),
             fresh: HashSet::new(),
+            written: HashMap::new(),
+            hasher: RandomState::new(),
             current: Current::None,
             pool: None,
             threads,
@@ -206,11 +244,21 @@ impl DiskSink {
 
     /// Waits for queued writes and returns the report, or the first write
     /// error.
-    pub fn close(mut self) -> Result<ExtractReport> {
-        if let Some(pool) = self.pool.take() {
-            pool.join()?;
-        }
-        Ok(std::mem::take(&mut self.report))
+    pub fn close(self) -> Result<ExtractReport> {
+        let (report, result) = self.close_with_report();
+        result.map(|()| report)
+    }
+
+    /// Like [`DiskSink::close`], but says what was written even when a
+    /// write failed, so that it can be undone.
+    pub fn close_with_report(mut self) -> (ExtractReport, Result<()>) {
+        let result = self.wait_for_writes();
+        (std::mem::take(&mut self.report), result)
+    }
+
+    /// Waits until every queued file is on disk.
+    fn wait_for_writes(&mut self) -> Result<()> {
+        self.pool.take().map_or(Ok(()), WriterPool::join)
     }
 
     fn skip(&mut self, entry: &Entry, reason: SkipReason) -> Result<Option<Box<dyn Write + '_>>> {
@@ -243,17 +291,16 @@ impl DiskSink {
         Ok(())
     }
 
-    /// Applies the overwrite policy. `Ok(false)` means skip the entry.
-    fn may_write(&mut self, target: &Path, entry: &Entry) -> Result<bool> {
-        let in_fresh_dir = target.parent().is_some_and(|p| self.fresh.contains(p));
-        if self.overwrite == Overwrite::Always || in_fresh_dir || !target.exists() {
-            return Ok(true);
-        }
-        if self.overwrite == Overwrite::Never {
-            return Ok(false);
+    /// Applies the overwrite policy to a file that exists. `Ok(false)` means
+    /// skip the entry.
+    fn may_replace(&mut self, path: &Path, entry: &Entry) -> Result<bool> {
+        match self.overwrite {
+            Overwrite::Always => return Ok(true),
+            Overwrite::Never => return Ok(false),
+            Overwrite::Ask => {}
         }
         let Some(ask) = self.on_conflict.as_mut() else { return Ok(true) };
-        match ask(target, entry) {
+        match ask(path, entry) {
             Conflict::Replace => Ok(true),
             Conflict::Skip => Ok(false),
             Conflict::ReplaceAll => {
@@ -266,6 +313,46 @@ impl DiskSink {
             }
             Conflict::Cancel => Err(Error::Cancelled),
         }
+    }
+
+    /// Key of a path on disk. Windows ignores case; upper case also joins a
+    /// few letters it tells apart, which only costs a check on the disk.
+    fn disk_key(&self, path: &Path) -> u64 {
+        self.hasher.hash_one(path.to_string_lossy().to_uppercase())
+    }
+
+    /// Decides what happens with a file's name, asking if needed. `None`
+    /// means skip the entry.
+    fn claim(&mut self, path: &Path, entry: &Entry) -> Result<Option<Target>> {
+        let earlier = self.written.get(&self.disk_key(path)).copied();
+        if earlier.is_some() {
+            // The file with that name may still be in the queue.
+            self.wait_for_writes()?;
+            if earlier == Some(self.hasher.hash_one(&*entry.path)) {
+                // The same path again: tar archives that were added to work
+                // this way, the last one counts.
+                return Ok(Some(Target::Repeats));
+            }
+            // "README" and "readme", or names that differ only in characters
+            // Windows cannot store: another file, treated as any conflict.
+        } else if path.parent().is_some_and(|p| self.fresh.contains(p)) {
+            return Ok(Some(Target::New));
+        }
+        if !path.exists() {
+            return Ok(Some(Target::New));
+        }
+        Ok(self.may_replace(path, entry)?.then_some(Target::Replaces))
+    }
+
+    /// Takes note of a file that was written (or is in the queue).
+    fn record(&mut self, path: PathBuf, target: Target, entry: &Entry) {
+        let (disk, inside) = (self.disk_key(&path), self.hasher.hash_one(&*entry.path));
+        self.written.insert(disk, inside);
+        if target == Target::New {
+            self.report.created_files.push(path);
+        }
+        self.report.files += 1;
+        self.report.bytes += entry.size.unwrap_or(0);
     }
 }
 
@@ -291,23 +378,20 @@ impl ExtractSink for DiskSink {
                 if let Some(parent) = target.parent() {
                     self.ensure_dir(parent)?;
                 }
-                let is_new = target.parent().is_some_and(|p| self.fresh.contains(p)) || !target.exists();
-                if !is_new && !self.may_write(&target, entry)? {
+                let Some(kind) = self.claim(&target, entry)? else {
                     return self.skip(entry, SkipReason::Exists);
-                }
-                if is_new {
-                    self.report.created_files.push(target.clone());
-                }
+                };
                 let small = self.threads > 0 && entry.size.is_some_and(|s| s <= SMALL_FILE);
                 self.current = if small {
-                    Current::Memory(target, Vec::with_capacity(entry.size.unwrap_or(0) as usize))
+                    let data = Vec::with_capacity(entry.size.unwrap_or(0) as usize);
+                    Current::Memory { path: target, target: kind, data }
                 } else {
                     let part = part_path(&target);
-                    let file = File::create(&part)?;
-                    Current::File { target, part, w: BufWriter::with_capacity(256 * 1024, file) }
+                    let file = create_marked(&part, self.zone.as_deref())?;
+                    Current::File { path: target, target: kind, part, w: BufWriter::with_capacity(256 * 1024, file) }
                 };
                 Ok(Some(match &mut self.current {
-                    Current::Memory(_, buf) => Box::new(buf),
+                    Current::Memory { data, .. } => Box::new(data),
                     Current::File { w, .. } => Box::new(w),
                     Current::None => unreachable!(),
                 }))
@@ -323,39 +407,34 @@ impl ExtractSink for DiskSink {
             })
         });
         match std::mem::replace(&mut self.current, Current::None) {
-            Current::None => return Ok(()),
-            Current::File { target, part, w } => {
-                let file = w.into_inner().map_err(|e| e.into_error())?;
-                if let Some(t) = mtime {
-                    let _ = file.set_modified(t);
-                }
-                drop(file);
+            Current::None => {}
+            Current::File { path, target, part, w } => {
+                let written = w.into_inner().map_err(|e| e.into_error()).map(|file| {
+                    if let Some(t) = mtime {
+                        let _ = file.set_modified(t);
+                    }
+                });
                 // Complete: it takes its real name (replacing an older file).
-                if let Err(e) = fs::rename(&part, &target) {
+                if let Err(e) = written.and_then(|()| fs::rename(&part, &path)) {
                     let _ = fs::remove_file(&part);
                     return Err(Error::Io(e));
                 }
-                if let Some(z) = &self.zone {
-                    z.apply(&target);
-                }
+                self.record(path, target, entry);
             }
-            Current::Memory(path, data) => {
+            Current::Memory { path, target, data } => {
                 let threads = self.threads;
                 let pool = self.pool.get_or_insert_with(|| WriterPool::new(threads));
-                pool.submit(Job { path, data, mtime, zone: self.zone.clone() })?;
+                pool.submit(Job { path: path.clone(), target, data, mtime, zone: self.zone.clone() })?;
+                self.record(path, target, entry);
             }
         }
-        self.report.files += 1;
-        self.report.bytes += entry.size.unwrap_or(0);
         Ok(())
     }
 
     fn abort(&mut self, _entry: &Entry) {
-        if let Current::File { target, part, w } = std::mem::replace(&mut self.current, Current::None) {
+        if let Current::File { part, w, .. } = std::mem::replace(&mut self.current, Current::None) {
             drop(w);
             let _ = fs::remove_file(part);
-            // It was never written under its real name.
-            self.report.created_files.retain(|p| *p != target);
         }
     }
 }
@@ -371,6 +450,7 @@ impl Drop for DiskSink {
 
 struct Job {
     path: PathBuf,
+    target: Target,
     data: Vec<u8>,
     mtime: Option<SystemTime>,
     zone: Option<Arc<Zone>>,
@@ -378,21 +458,28 @@ struct Job {
 
 impl Job {
     fn write(self) -> io::Result<()> {
-        let mut f = File::create(&self.path)?;
-        f.write_all(&self.data)?;
-        if let Some(t) = self.mtime {
-            let _ = f.set_modified(t);
-        }
-        drop(f);
-        if let Some(z) = &self.zone {
-            z.apply(&self.path);
-        }
-        Ok(())
+        // A new file can be written in place: if that fails, it is removed.
+        let part = (self.target != Target::New).then(|| part_path(&self.path));
+        let to = part.as_deref().unwrap_or(&self.path);
+        let written = create_marked(to, self.zone.as_deref()).and_then(|mut f| {
+            f.write_all(&self.data)?;
+            // Last: the mark and the data change the modification time.
+            if let Some(t) = self.mtime {
+                let _ = f.set_modified(t);
+            }
+            Ok(())
+        });
+        let done = written.and_then(|()| part.as_ref().map_or(Ok(()), |p| fs::rename(p, &self.path)));
+        done.inspect_err(|_| {
+            let _ = fs::remove_file(to);
+        })
     }
 }
 
 struct WriterPool {
     senders: Vec<SyncSender<Job>>,
+    /// Thread that got the last file.
+    next: usize,
     handles: Vec<JoinHandle<()>>,
     error: Arc<Mutex<Option<io::Error>>>,
 }
@@ -415,17 +502,16 @@ impl WriterPool {
                 }
             }));
         }
-        WriterPool { senders, handles, error }
+        WriterPool { senders, next: 0, handles, error }
     }
 
-    /// The same path always goes to the same thread, so if an archive holds
-    /// a path twice the later entry still wins.
-    fn submit(&self, job: Job) -> Result<()> {
+    /// Queues a file. Files of the same archive that end up on the same path
+    /// never wait here together (see `DiskSink::claim`), so any thread will
+    /// do: they take turns.
+    fn submit(&mut self, job: Job) -> Result<()> {
         self.check()?;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        job.path.hash(&mut h);
-        let i = (h.finish() % self.senders.len() as u64) as usize;
-        self.senders[i].send(job).map_err(|_| Error::Io(io::Error::other("writer thread stopped")))
+        self.next = (self.next + 1) % self.senders.len();
+        self.senders[self.next].send(job).map_err(|_| Error::Io(io::Error::other("writer thread stopped")))
     }
 
     fn check(&self) -> Result<()> {

@@ -93,7 +93,8 @@ pub(crate) fn decoder(mut file: Source) -> io::Result<Box<dyn Read>> {
     if workers >= 2 {
         return Ok(Box::new(lzma_rust2::XzReaderMt::new(file, false, workers)?));
     }
-    Ok(Box::new(lzma_rust2::XzReader::new(io::BufReader::with_capacity(64 * 1024, file), true)))
+    let file = io::BufReader::with_capacity(64 * 1024, file);
+    Ok(Box::new(lzma_rust2::XzReader::new_mem_limit(file, true, crate::detect::LZMA_MEM_LIMIT_KB)))
 }
 
 #[cfg(test)]

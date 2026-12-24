@@ -36,6 +36,10 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    // The libraries loaded with the process come only from System32
+    // (LOAD_LIBRARY_SEARCH_SYSTEM32), never from the folder of the .exe:
+    // it is often Downloads. See src/system.rs for the rest.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
 }
 
 const RT_ICON: u16 = 3;
@@ -88,7 +92,7 @@ fn entry(res: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
     res.extend_from_slice(&0u32.to_le_bytes()); // Version
     res.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     res.extend_from_slice(data);
-    while res.len() % 4 != 0 {
+    while !res.len().is_multiple_of(4) {
         res.push(0);
     }
 }

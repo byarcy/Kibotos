@@ -11,6 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::open_file;
+use crate::bytes::u32_at;
 use crate::pump::{Pump, Selection};
 use crate::{ArchiveReader, Control, Entry, EntryId, EntryKind, Error, ExtractSink, Format, Result, Timestamp};
 
@@ -31,10 +32,6 @@ pub struct IsoBackend {
 
 fn bad(msg: &str) -> Error {
     Error::Corrupt(format!("ISO image: {msg}"))
-}
-
-fn u32_le(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
 /// Recording date: years since 1900, month, day, hour, minute, second,
@@ -146,11 +143,11 @@ impl<R: Read + Seek> Walk<'_, R> {
             }
             let flags = r[25];
             let ext_attr = u64::from(r[1]);
-            let start = (u64::from(u32_le(r, 2)) + ext_attr) * self.block;
-            let length = u64::from(u32_le(r, 10));
+            let start = (u64::from(u32_at(r, 2)) + ext_attr) * self.block;
+            let length = u64::from(u32_at(r, 10));
             let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             if flags & 0x02 != 0 {
-                subdirs.push((path.clone(), u64::from(u32_le(r, 2)), length));
+                subdirs.push((path.clone(), u64::from(u32_at(r, 2)), length));
                 let mut e = Entry::new(self.entries.len(), &path, EntryKind::Dir);
                 e.modified = record_time(&r[18..25]);
                 self.entries.push(e);
@@ -248,7 +245,7 @@ impl IsoBackend {
             return Err(bad("unsupported block size"));
         }
         let root = &desc[156..190];
-        let (root_lba, root_len) = (u64::from(u32_le(root, 2)), u64::from(u32_le(root, 10)));
+        let (root_lba, root_len) = (u64::from(u32_at(root, 2)), u64::from(u32_at(root, 10)));
         let mut w = Walk {
             r: file,
             len,

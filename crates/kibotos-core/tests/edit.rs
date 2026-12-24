@@ -231,3 +231,155 @@ fn sha256_of_entries() {
     let hex: String = hashes[0].1.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
+
+// ------------------------------------------ what an edit must not lose
+
+fn make_7z(path: &Path, files: &[(&str, &[u8])]) {
+    let mut w = sevenz_rust2::ArchiveWriter::create(path).unwrap();
+    for (name, data) in files {
+        w.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file(name), Some(*data)).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// The kept files go through a folder on disk. Their names may differ only
+/// in case, or not be valid on Windows at all.
+#[test]
+fn sevenz_keeps_names_the_disk_cannot_hold() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.7z");
+    let files: [(&str, &[u8]); 5] =
+        [("README", b"upper"), ("readme", b"lower"), ("aux.txt", b"device"), ("what?.txt", b"question"), ("junk.txt", b"x")];
+    make_7z(&archive, &files);
+    let changes = Changes { remove: vec![id_of(open(&archive, None).as_ref(), "junk.txt")], ..Default::default() };
+    update(&archive, &changes, &UpdateOptions::default(), &Control::new()).unwrap();
+    let got = contents(&archive, None);
+    assert_eq!(got.len(), 4);
+    for (name, data) in &files[..4] {
+        assert_eq!(got[*name].as_deref(), Some(*data), "{name}");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing left behind");
+}
+
+/// GNU tar and Python store large sizes only in the extended header, with 0
+/// in the normal one.
+#[test]
+fn tar_keeps_sizes_from_extended_headers() {
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.tar");
+    let data = b"content whose size is only in the extended header";
+    let mut b = tar::Builder::new(Vec::new());
+    b.append_pax_extensions([("size", data.len().to_string().as_bytes())]).unwrap();
+    let mut bytes = b.into_inner().unwrap();
+    bytes.truncate(bytes.len() - 1024);
+    let header = |name: &str, size: u64| {
+        let mut h = tar::Header::new_ustar();
+        h.set_path(name).unwrap();
+        h.set_size(size);
+        h.set_mode(0o644);
+        h.set_cksum();
+        h
+    };
+    bytes.extend_from_slice(header("large.bin", 0).as_bytes());
+    bytes.extend_from_slice(data);
+    bytes.resize(bytes.len().next_multiple_of(512), 0);
+    for (name, content) in [("junk.txt", b"x"), ("last.txt", b"y")] {
+        bytes.extend_from_slice(header(name, 1).as_bytes());
+        bytes.extend_from_slice(content);
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+    }
+    bytes.resize(bytes.len() + 1024, 0);
+    std::fs::write(&archive, bytes).unwrap();
+    assert_eq!(contents(&archive, None)["large.bin"].as_deref(), Some(&data[..]));
+
+    let r = open(&archive, None);
+    let changes = Changes {
+        remove: vec![id_of(r.as_ref(), "junk.txt")],
+        rename: vec![(id_of(r.as_ref(), "last.txt"), "renamed.txt".into())],
+        ..Default::default()
+    };
+    drop(r);
+    update(&archive, &changes, &UpdateOptions::default(), &Control::new()).unwrap();
+    let got = contents(&archive, None);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got["large.bin"].as_deref(), Some(&data[..]));
+    assert_eq!(got["renamed.txt"].as_deref(), Some(&b"y"[..]));
+}
+
+#[test]
+fn zip_keeps_links_and_undecodable_names() {
+    use std::io::Write;
+    let dir = TempDir::new().unwrap();
+    let archive = dir.path().join("a.zip");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let o = zip::write::SimpleFileOptions::default();
+    z.start_file("target.txt", o).unwrap();
+    z.write_all(b"data").unwrap();
+    z.add_symlink("link", "target.txt", o).unwrap();
+    z.add_symlink("moved", "target.txt", o).unwrap();
+    z.finish().unwrap();
+    let r = open(&archive, None);
+    assert_eq!(r.entries()[1].kind, EntryKind::Link);
+    let changes = Changes { rename: vec![(id_of(r.as_ref(), "moved"), "renamed".into())], ..Default::default() };
+    drop(r);
+    update(&archive, &changes, &UpdateOptions::default(), &Control::new()).unwrap();
+    let kinds: Vec<_> = open(&archive, None).entries().iter().map(|e| (e.path.to_string(), e.kind)).collect();
+    let expected = [("target.txt", EntryKind::File), ("link", EntryKind::Link), ("renamed", EntryKind::Link)];
+    assert_eq!(kinds, expected.map(|(n, k)| (n.to_string(), k)));
+}
+
+#[cfg(windows)]
+#[test]
+fn the_mark_of_the_web_survives_an_edit() {
+    let dir = TempDir::new().unwrap();
+    let base = source(dir.path());
+    for format in [CreateFormat::Zip, CreateFormat::SevenZip, CreateFormat::Tar(None)] {
+        let archive = dir.path().join(format!("a.{}", format.extension()));
+        let copts = CreateOptions { format, ..Default::default() };
+        kibotos_core::create(&archive, std::slice::from_ref(&base), &copts, &Control::new()).unwrap();
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        let mut stream = archive.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        std::fs::write(stream, mark).unwrap();
+        let changes = Changes { new_dirs: vec!["new".into()], ..Default::default() };
+        update(&archive, &changes, &UpdateOptions::default(), &Control::new()).unwrap();
+        assert_eq!(kibotos_core::zone::read(&archive).as_deref(), Some(&mark[..]), "{format:?}");
+    }
+}
+
+/// Adding a file over an entry with the same name replaces it. If the file
+/// cannot be read, the old entry must not be lost.
+#[cfg(windows)]
+#[test]
+fn an_unreadable_file_does_not_delete_the_entry_it_replaces() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TempDir::new().unwrap();
+    let base = source(dir.path());
+    let incoming = dir.path().join("incoming");
+    write(&incoming.join("a.txt"), b"newer");
+    write(&incoming.join("other.txt"), b"other");
+    for format in [CreateFormat::Zip, CreateFormat::SevenZip, CreateFormat::Tar(None)] {
+        let archive = dir.path().join(format!("a.{}", format.extension()));
+        let copts = CreateOptions { format, ..Default::default() };
+        kibotos_core::create(&archive, std::slice::from_ref(&base), &copts, &Control::new()).unwrap();
+        let before = std::fs::read(&archive).unwrap();
+        let add = |name: &str| Changes { add: vec![incoming.join(name)], add_into: "datos".into(), ..Default::default() };
+
+        // Open somewhere else without sharing: it cannot be read.
+        let locked = |name: &str| std::fs::OpenOptions::new().read(true).share_mode(0).open(incoming.join(name)).unwrap();
+        let hold = locked("a.txt");
+        let err = update(&archive, &add("a.txt"), &UpdateOptions::default(), &Control::new()).unwrap_err();
+        assert!(matches!(&err, Error::Io(e) if e.to_string().contains("a.txt")), "{format:?}: {err:?}");
+        assert_eq!(std::fs::read(&archive).unwrap(), before, "{format:?}: the original is intact");
+        drop(hold);
+
+        // A file that replaces nothing is only left out and reported.
+        let hold = locked("other.txt");
+        let report = update(&archive, &add("other.txt"), &UpdateOptions::default(), &Control::new()).unwrap();
+        assert_eq!(report.skipped.len(), 1, "{format:?}");
+        drop(hold);
+
+        update(&archive, &add("a.txt"), &UpdateOptions::default(), &Control::new()).unwrap();
+        assert_eq!(contents(&archive, None)["datos/a.txt"].as_deref(), Some(&b"newer"[..]), "{format:?}");
+    }
+}

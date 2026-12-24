@@ -62,7 +62,7 @@ fn read_only_reason(arc: &Loaded) -> Option<String> {
 /// not in a message.
 pub(super) fn editable(hwnd: HWND, explain: bool) -> bool {
     let state = with_app(|a| {
-        if a.job.is_some() || a.loading || a.fs.is_some() {
+        if a.job.busy() || a.loading.is_some() || a.fs.is_some() {
             return Err(None);
         }
         let arc = a.archive.as_ref().ok_or(None)?;
@@ -93,14 +93,15 @@ pub(super) struct AfterLoad {
 /// `reopen`, the archive is opened again at the same folder afterwards
 /// (always, even on failure: the reader was detached).
 pub(super) fn apply(hwnd: HWND, changes: Changes, after: Option<AfterLoad>, reopen: bool) -> bool {
-    let Some((path, mut password, needs_password, encrypted)) = with_app(|a| {
+    let Some((path, mut password, needs_password, encrypted, staged)) = with_app(|a| {
         let arc = a.archive.as_ref()?;
         let entries = arc.reader.entries();
         let encrypted = entries.iter().any(|e| e.encrypted);
         // 7z content is compressed again (it must be decrypted); added or
         // replaced ZIP files are encrypted like the rest.
         let rewrites = arc.reader.format() == Format::SevenZip || !changes.add.is_empty() || !changes.replace.is_empty();
-        Some((arc.path.clone(), arc.password.clone(), encrypted && rewrites, encrypted))
+        let staged = encrypted && arc.reader.format() == Format::SevenZip;
+        Some((arc.path.clone(), arc.password.clone(), encrypted && rewrites, encrypted, staged))
     }) else {
         return false;
     };
@@ -122,12 +123,19 @@ pub(super) fn apply(hwnd: HWND, changes: Changes, after: Option<AfterLoad>, reop
                 arc.reader = Box::new(detached);
             }
         });
-        let opts = UpdateOptions { password: password.clone(), encrypt_new: encrypted, level, threads: 0 };
+        // The content of an encrypted 7z is on disk, decrypted, while it is
+        // compressed again: in this session's folder, which is cleaned at
+        // the next start even if Kibotós is killed.
+        let staging = if staged { temp::new_slot().ok() } else { None };
+        let opts = UpdateOptions { password: password.clone(), encrypt_new: encrypted, level, threads: 0, staging };
         let (p2, c2, check) = (path.clone(), changes.clone(), needs_password);
         let title = format!("{} {name}", t::PROGRESS_UPDATING);
         let (result, took) = crate::task::run(Some(hwnd), crate::progress::Kind::Update, &title, &name, move |ctl| {
             if check {
-                verify_password(&p2, opts.password.as_deref(), ctl)?;
+                // Whatever the size: a wrong ZIP password would encrypt the
+                // new files with it.
+                let mut reader = kibotos_core::open_with(&p2, &OpenOptions { password: opts.password.clone() }, ctl)?;
+                job::verify_password(reader.as_mut(), None, u64::MAX, ctl)?;
             }
             kibotos_core::edit::update(&p2, &c2, &opts, ctl)
         });
@@ -160,22 +168,6 @@ pub(super) fn apply(hwnd: HWND, changes: Changes, after: Option<AfterLoad>, reop
         reopen_here(hwnd, password);
     }
     ok
-}
-
-/// Checks the password on the smallest encrypted file before anything is
-/// written (a wrong ZIP password would encrypt new files differently).
-fn verify_password(path: &Path, password: Option<&str>, ctl: &Control) -> kibotos_core::Result<()> {
-    let mut reader = kibotos_core::open(path, &OpenOptions { password: password.map(str::to_owned) })?;
-    let smallest = reader
-        .entries()
-        .iter()
-        .filter(|e| e.encrypted && e.kind == EntryKind::File)
-        .min_by_key(|e| e.size.unwrap_or(u64::MAX))
-        .map(|e| e.id);
-    if let Some(id) = smallest {
-        reader.extract(&[id], &mut kibotos_core::MemorySink::new(), ctl)?;
-    }
-    Ok(())
 }
 
 /// Opens the archive again at the folder shown now.
@@ -273,7 +265,7 @@ pub(super) fn begin_rename(hwnd: HWND) {
 /// its extension, as Explorer does.
 pub(super) fn allow_label_edit(row: usize) -> bool {
     let Some((list, stem)) = with_app(|a| {
-        if a.job.is_some() || a.loading || a.fs.is_some() || !a.query.is_empty() {
+        if a.job.busy() || a.loading.is_some() || a.fs.is_some() || !a.query.is_empty() {
             return None;
         }
         let arc = a.archive.as_ref()?;
@@ -296,16 +288,6 @@ pub(super) fn allow_label_edit(row: usize) -> bool {
     true
 }
 
-/// Device names Windows reserves, with or without an extension.
-fn reserved(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
-}
-
 /// Checks a name typed for an item and returns it cleaned up.
 fn check_name(typed: &str) -> std::result::Result<String, &'static str> {
     // Like Explorer: surrounding spaces and trailing dots are dropped.
@@ -313,10 +295,17 @@ fn check_name(typed: &str) -> std::result::Result<String, &'static str> {
     if name.is_empty() || name.chars().any(|c| c < ' ' || "\\/:*?\"<>|".contains(c)) {
         return Err(t::RENAME_INVALID);
     }
-    if reserved(&name) {
+    if kibotos_core::safety::is_reserved(&name) {
         return Err(t::RENAME_RESERVED);
     }
     Ok(name)
+}
+
+/// What follows the first `depth` names of a stored path: "" or "/rest".
+/// Stored paths may have separators the tree does not show (a leading "/"),
+/// so they are matched by names, not by length.
+fn below(path: &str, depth: usize) -> String {
+    path.split('/').filter(|c| !c.is_empty()).skip(depth).flat_map(|c| ["/", c]).collect()
 }
 
 /// LVN_ENDLABELEDIT (posted): renames `node` to `typed`.
@@ -339,7 +328,7 @@ pub(super) fn finish_rename(hwnd: HWND, node: NodeId, typed: String) {
         if index.children(parent).iter().any(|&c| c != node && index.name_lower(c) == lower) {
             return Some(Err(strings::rename_exists(&name)));
         }
-        let old = index.path(node);
+        let depth = index.path(node).split('/').count();
         let parent_path = index.path(parent);
         let new = if parent_path.is_empty() { name.clone() } else { format!("{parent_path}/{name}") };
         let mut ids = Vec::new();
@@ -347,13 +336,7 @@ pub(super) fn finish_rename(hwnd: HWND, node: NodeId, typed: String) {
         let entries = arc.reader.entries();
         let rename = ids
             .into_iter()
-            .map(|id| {
-                let p = &entries[id as usize].path;
-                // The index path may differ from the stored one only in
-                // normalization; everything under `old` is moved.
-                let rest = p.get(old.len()..).unwrap_or("");
-                (id, format!("{new}{rest}"))
-            })
+            .map(|id| (id, format!("{new}{}", below(&entries[id as usize].path, depth))))
             .collect::<Vec<_>>();
         Some(Ok((rename, new)))
     }) else {
@@ -484,7 +467,7 @@ pub(super) fn check_edited(hwnd: HWND) {
     if ASKING.with(|a| a.get()) || MENU_OPEN.with(|m| m.get()) {
         return;
     }
-    let Some(path) = with_app(|a| a.archive.as_ref().filter(|_| a.job.is_none() && !a.loading).map(|l| l.path.clone())) else {
+    let Some(path) = with_app(|a| a.archive.as_ref().filter(|_| !a.job.busy() && a.loading.is_none()).map(|l| l.path.clone())) else {
         return;
     };
     let edited = temp::edited(&path);
@@ -535,12 +518,13 @@ pub(super) fn save_edited(hwnd: HWND, edited: &[(PathBuf, String)], reopen: bool
     if replace.is_empty() {
         return false;
     }
-    let files: Vec<PathBuf> = replace.iter().map(|(_, f)| f.clone()).collect();
+    // Which version of each file is being saved.
+    let files: Vec<_> = replace.iter().map(|(_, f)| (f.clone(), temp::mtime(f))).collect();
     let select = edited.first().map(|(_, e)| e.clone()).unwrap_or_default();
     let ok = apply(hwnd, Changes { replace, ..Default::default() }, Some(AfterLoad { select, rename: false }), reopen);
     if ok {
-        for f in &files {
-            temp::accept(f);
+        for (file, saved) in &files {
+            temp::accept(file, *saved);
         }
     }
     ok
@@ -583,9 +567,13 @@ pub(super) fn sha256_selected(hwnd: HWND) {
             });
         }
         let (p2, pw, ids2) = (path.clone(), password.clone(), ids.clone());
+        let spare = spare_reader(&path);
         let title = format!("{} {name}", t::PROGRESS_HASHING);
         let (result, _) = crate::task::run(Some(hwnd), crate::progress::Kind::Other, &title, &name, move |ctl| {
-            let mut reader = kibotos_core::open(&p2, &OpenOptions { password: pw })?;
+            let mut reader = match spare {
+                Some(r) => r,
+                None => kibotos_core::open_with(&p2, &OpenOptions { password: pw }, ctl)?,
+            };
             kibotos_core::sha256(reader.as_mut(), &ids2, ctl)
         });
         match result {
@@ -643,7 +631,15 @@ mod tests {
         assert!(check_name("a:b").is_err());
         assert!(check_name("con.txt").is_err());
         assert!(check_name("COM1").is_err());
-        assert_eq!(check_name("COM0"), Ok("COM0".into()));
+        // Older Windows versions reserve it, so extraction refuses it too.
+        assert!(check_name("COM0").is_err());
         assert_eq!(check_name("console"), Ok("console".into()));
+    }
+
+    #[test]
+    fn renamed_folders_keep_what_is_below() {
+        assert_eq!(below("docs/2026/a.txt", 1), "/2026/a.txt");
+        assert_eq!(below("docs/2026", 2), "");
+        assert_eq!(below("/docs//2026/a.txt", 2), "/a.txt");
     }
 }

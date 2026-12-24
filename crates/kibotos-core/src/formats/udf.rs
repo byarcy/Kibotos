@@ -8,12 +8,17 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::bytes::{u16_at, u32_at, u64_at};
 use crate::{Entry, EntryKind, Error, Result, Timestamp};
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 4_000_000;
 const MAX_DIR_BYTES: u64 = 64 << 20;
+/// Extents of one file.
 const MAX_EXTENTS: usize = 1 << 20;
+/// Extents of all files together. Any number of names can point to the same
+/// heavily fragmented file, so the limit per file does not bound the total.
+const MAX_TOTAL_EXTENTS: usize = 8 << 20;
 /// Marks an extent that reads as zeros (allocated but not recorded).
 pub(crate) const ZEROS: u64 = u64::MAX;
 
@@ -42,18 +47,6 @@ const TAG_EXT_FILE_ENTRY: u16 = 266;
 
 fn bad(msg: &str) -> Error {
     Error::Corrupt(format!("UDF: {msg}"))
-}
-
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 /// The tag identifier of a descriptor, if its checksum is right.
@@ -98,8 +91,9 @@ fn timestamp(b: &[u8]) -> Option<Timestamp> {
 enum Map {
     /// Blocks of a partition on the disc.
     Physical { start: u64 },
-    /// Blocks of the metadata file, itself stored in a physical partition.
-    Metadata { extents: Vec<(u64, u64)> },
+    /// Blocks of the metadata file, itself stored in a physical partition:
+    /// (offset within the file, offset on the disc), and the file's length.
+    Metadata { extents: Vec<(u64, u64)>, len: u64 },
 }
 
 struct Udf<'a, R> {
@@ -109,6 +103,8 @@ struct Udf<'a, R> {
     maps: Vec<Map>,
     entries: Vec<Entry>,
     extents: Vec<Vec<(u64, u64)>>,
+    /// What is left of [`MAX_TOTAL_EXTENTS`].
+    extents_left: usize,
     seen: HashSet<u64>,
 }
 
@@ -127,20 +123,18 @@ impl<R: Read + Seek> Udf<'_, R> {
     fn locate(&self, part: u16, lbn: u32) -> Result<u64> {
         match self.maps.get(part as usize).ok_or_else(|| bad("unknown partition"))? {
             Map::Physical { start } => Ok(start + u64::from(lbn) * self.bs),
-            Map::Metadata { extents } => {
-                let mut off = u64::from(lbn) * self.bs;
-                for &(at, len) in extents {
-                    if off < len {
-                        return Ok(at + off);
-                    }
-                    off -= len;
+            Map::Metadata { extents, len } => {
+                let off = u64::from(lbn) * self.bs;
+                let i = extents.partition_point(|e| e.0 <= off);
+                match i.checked_sub(1).and_then(|i| extents.get(i)) {
+                    Some((from, at)) if off < *len => Ok(at + (off - from)),
+                    _ => Err(bad("block outside the metadata file")),
                 }
-                Err(bad("block outside the metadata file"))
             }
         }
     }
 
-    /// Reads a File Entry or Extended File Entry: (type, size, mtime, extents).
+    /// Reads a File Entry or Extended File Entry.
     fn file_entry(&mut self, part: u16, lbn: u32) -> Result<FileInfo> {
         let at = self.locate(part, lbn)?;
         let fe = self.read_at(at, self.bs)?;
@@ -152,61 +146,65 @@ impl<R: Read + Seek> Udf<'_, R> {
         let file_type = fe[27];
         let ad_start = base + ea_len as usize;
         let ad_end = ad_start.checked_add(ad_len as usize).filter(|&e| e <= fe.len()).ok_or_else(|| bad("bad file entry"))?;
-        let mut extents = Vec::new();
-        match u16_at(&fe, 34) & 7 {
+        let extents = match u16_at(&fe, 34) & 7 {
             // Data embedded in the entry itself.
-            3 => extents.push((at + ad_start as u64, u64::from(ad_len).min(info_len))),
-            kind @ (0 | 1) => {
-                let mut ads = fe[ad_start..ad_end].to_vec();
-                let mut guard = 0;
-                loop {
-                    let step = if kind == 0 { 8 } else { 16 };
-                    let mut next = None;
-                    for ad in ads.chunks_exact(step) {
-                        let raw = u32_at(ad, 0);
-                        let (ext_type, len) = (raw >> 30, u64::from(raw & 0x3FFF_FFFF));
-                        if len == 0 {
-                            break;
-                        }
-                        let block = u32_at(ad, 4);
-                        let ad_part = if kind == 0 { part } else { u16_at(ad, 8) };
-                        match ext_type {
-                            0 => extents.push((self.locate(ad_part, block)?, len)),
-                            3 => {
-                                next = Some((ad_part, block));
-                                break;
-                            }
-                            _ => extents.push((ZEROS, len)),
-                        }
-                        if extents.len() > MAX_EXTENTS {
-                            return Err(bad("too many extents"));
-                        }
-                    }
-                    // A continuation: more descriptors in an extent of their own.
-                    let Some((p, b)) = next else { break };
-                    guard += 1;
-                    if guard > 4096 {
-                        return Err(bad("allocation descriptor loop"));
-                    }
-                    let at = self.locate(p, b)?;
-                    let aed = self.read_at(at, self.bs)?;
-                    if tag(&aed) != Some(TAG_AED) {
-                        return Err(bad("bad allocation extent"));
-                    }
-                    let n = (u32_at(&aed, 20) as usize).min(aed.len() - 24);
-                    ads = aed[24..24 + n].to_vec();
-                }
-                // Trim to the file's length (the last extent may be padded).
-                let mut left = info_len;
-                for e in &mut extents {
-                    e.1 = e.1.min(left);
-                    left -= e.1;
-                }
-                extents.retain(|e| e.1 > 0);
-            }
+            3 => vec![(at + ad_start as u64, u64::from(ad_len).min(info_len))],
+            kind @ (0 | 1) => self.extents_of(part, kind == 1, fe[ad_start..ad_end].to_vec(), info_len)?,
             _ => return Err(Error::Unsupported("UDF extended allocation descriptors".into())),
-        }
+        };
+        self.extents_left = self.extents_left.checked_sub(extents.len()).ok_or_else(|| bad("too many extents"))?;
         Ok(FileInfo { file_type, size: info_len, modified: mtime, extents })
+    }
+
+    /// Follows a file's allocation descriptors (`long`: 16 bytes each, with
+    /// their partition) and returns its data ranges, cut to `info_len`.
+    fn extents_of(&mut self, part: u16, long: bool, mut ads: Vec<u8>, info_len: u64) -> Result<Ranges> {
+        let mut extents = Vec::new();
+        let mut guard = 0;
+        loop {
+            let mut next = None;
+            for ad in ads.chunks_exact(if long { 16 } else { 8 }) {
+                let raw = u32_at(ad, 0);
+                let (ext_type, len) = (raw >> 30, u64::from(raw & 0x3FFF_FFFF));
+                if len == 0 {
+                    break;
+                }
+                let block = u32_at(ad, 4);
+                let ad_part = if long { u16_at(ad, 8) } else { part };
+                match ext_type {
+                    0 => extents.push((self.locate(ad_part, block)?, len)),
+                    3 => {
+                        next = Some((ad_part, block));
+                        break;
+                    }
+                    _ => extents.push((ZEROS, len)),
+                }
+                if extents.len() > MAX_EXTENTS.min(self.extents_left) {
+                    return Err(bad("too many extents"));
+                }
+            }
+            // A continuation: more descriptors in an extent of their own.
+            let Some((p, b)) = next else { break };
+            guard += 1;
+            if guard > 4096 {
+                return Err(bad("allocation descriptor loop"));
+            }
+            let at = self.locate(p, b)?;
+            let aed = self.read_at(at, self.bs)?;
+            if tag(&aed) != Some(TAG_AED) {
+                return Err(bad("bad allocation extent"));
+            }
+            let n = (u32_at(&aed, 20) as usize).min(aed.len() - 24);
+            ads = aed[24..24 + n].to_vec();
+        }
+        // Trim to the file's length (the last extent may be padded).
+        let mut left = info_len;
+        for e in &mut extents {
+            e.1 = e.1.min(left);
+            left -= e.1;
+        }
+        extents.retain(|e| e.1 > 0);
+        Ok(extents)
     }
 
     fn read_extents(&mut self, extents: &[(u64, u64)], cap: u64) -> Result<Vec<u8>> {
@@ -300,7 +298,7 @@ pub(crate) fn read<R: Read + Seek>(r: &mut R, len: u64) -> Result<Tree> {
         }
     }
     let (bs, vds_len, vds_at) = found.ok_or_else(|| bad("no anchor"))?;
-    let mut u = Udf { r, len, bs, maps: Vec::new(), entries: Vec::new(), extents: Vec::new(), seen: HashSet::new() };
+    let mut u = Udf { r, len, bs, maps: Vec::new(), entries: Vec::new(), extents: Vec::new(), extents_left: MAX_TOTAL_EXTENTS, seen: HashSet::new() };
 
     // Volume descriptor sequence: partitions and the logical volume.
     let mut partitions: Vec<(u16, u64)> = Vec::new();
@@ -352,7 +350,15 @@ pub(crate) fn read<R: Read + Seek>(r: &mut R, len: u64) -> Result<Tree> {
         if extents.iter().any(|e| e.0 == ZEROS) {
             return Err(bad("sparse metadata file"));
         }
-        u.maps[index] = Map::Metadata { extents };
+        let mut len = 0;
+        let extents = extents
+            .into_iter()
+            .map(|(at, n)| {
+                len += n;
+                (len - n, at)
+            })
+            .collect();
+        u.maps[index] = Map::Metadata { extents, len };
     }
 
     // File set descriptor, then the root directory.
@@ -370,6 +376,31 @@ pub(crate) fn read<R: Read + Seek>(r: &mut R, len: u64) -> Result<Tree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image(extents_left: usize, r: &mut std::io::Cursor<Vec<u8>>) -> Udf<'_, std::io::Cursor<Vec<u8>>> {
+        let maps = vec![Map::Physical { start: 0 }];
+        Udf { r, len: 0, bs: 2048, maps, entries: vec![], extents: vec![], extents_left, seen: HashSet::new() }
+    }
+
+    #[test]
+    fn extents_are_limited_for_the_whole_image() {
+        // Four short descriptors: 2048 bytes each, in blocks 1 to 4.
+        let ads: Vec<u8> = (1..=4u32).flat_map(|b| [2048u32.to_le_bytes(), b.to_le_bytes()].concat()).collect();
+        let mut r = std::io::Cursor::new(Vec::new());
+        assert_eq!(image(4, &mut r).extents_of(0, false, ads.clone(), 5000).unwrap(), [(2048, 2048), (4096, 2048), (6144, 904)]);
+        assert!(image(3, &mut r).extents_of(0, false, ads, 5000).is_err());
+    }
+
+    #[test]
+    fn metadata_blocks_are_found() {
+        let mut r = std::io::Cursor::new(Vec::new());
+        let mut u = image(0, &mut r);
+        // Two pieces of two blocks each, at 100,000 and 500,000.
+        u.maps[0] = Map::Metadata { extents: vec![(0, 100_000), (4096, 500_000)], len: 8192 };
+        assert_eq!(u.locate(0, 1).unwrap(), 102_048);
+        assert_eq!(u.locate(0, 2).unwrap(), 500_000);
+        assert!(u.locate(0, 4).is_err());
+    }
 
     #[test]
     fn decodes_names_and_times() {

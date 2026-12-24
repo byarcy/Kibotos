@@ -12,16 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kibotos_core::Control;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HBRUSH, HFONT, HGDIOBJ};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32, PBM_SETSTATE, PBST_NORMAL, PBST_PAUSED, PROGRESS_CLASSW};
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
-use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, w};
 
+use crate::popup::{self, Popup};
 use crate::strings::{self, t};
 
 const TIMER: usize = 1;
@@ -42,14 +40,13 @@ pub enum Kind {
 }
 
 struct State {
-    hwnd: HWND,
+    popup: Popup,
     bar: HWND,
     detail: HWND,
     /// Elapsed and remaining time.
     times: HWND,
     button: HWND,
     pause: HWND,
-    font: HFONT,
     ctl: Arc<Control>,
     kind: Kind,
     title: String,
@@ -65,13 +62,9 @@ thread_local! {
     static CURRENT: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-fn scale(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
-}
-
 /// The open progress window, for `IsDialogMessage` in the message loop.
 pub fn current() -> Option<HWND> {
-    CURRENT.with(|c| c.borrow().as_ref().map(|s| s.hwnd))
+    CURRENT.with(|c| c.borrow().as_ref().map(|s| s.popup.hwnd))
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -124,7 +117,7 @@ fn confirm_cancel() {
     let Some((hwnd, ctl, kind, title, was_paused)) = CURRENT.with(|c| {
         let c = c.borrow();
         let s = c.as_ref().filter(|s| !s.cancelling)?;
-        Some((s.hwnd, s.ctl.clone(), s.kind, s.title.clone(), s.ctl.is_paused()))
+        Some((s.popup.hwnd, s.ctl.clone(), s.kind, s.title.clone(), s.ctl.is_paused()))
     }) else {
         return;
     };
@@ -138,7 +131,7 @@ fn confirm_cancel() {
     const YES: i32 = 100;
     let choice = crate::dialogs::choose(hwnd, &title, main, text, &[(IDCANCEL.0, t::KEEP_WORKING), (YES, t::CANCEL_YES)]);
     if choice == YES {
-        request_cancel();
+        request_cancel(&ctl);
     } else if !was_paused {
         ctl.resume();
     }
@@ -150,13 +143,16 @@ pub fn ask_cancel() {
     confirm_cancel();
 }
 
-fn request_cancel() {
+/// Cancels the work the user was asked about. It may have ended while the
+/// question was open, and the window may show the next one by now, which
+/// nobody asked about.
+fn request_cancel(ctl: &Arc<Control>) {
+    // Cancelling also ends a pause (the worker must reach its next
+    // checkpoint to stop).
+    ctl.cancel();
     let Some((detail, button, pause)) = CURRENT.with(|c| {
         let mut c = c.borrow_mut();
-        let s = c.as_mut()?;
-        // Cancelling also ends a pause (the worker must reach its next
-        // checkpoint to stop).
-        s.ctl.cancel();
+        let s = c.as_mut().filter(|s| Arc::ptr_eq(&s.ctl, ctl))?;
         s.cancelling = true;
         Some((s.detail, s.button, s.pause))
     }) else {
@@ -235,7 +231,7 @@ fn tick() {
         } else {
             strings::progress_detail(p.entries_done, p.entries_total, p.bytes_done, p.bytes_total, rate)
         };
-        Some((s.hwnd, s.bar, s.detail, s.times, show, pos, text, time_text))
+        Some((s.popup.hwnd, s.bar, s.detail, s.times, show, pos, text, time_text))
     }) else {
         return;
     };
@@ -256,7 +252,7 @@ pub fn show_now() -> Option<HWND> {
         let mut c = c.borrow_mut();
         let s = c.as_mut()?;
         s.shown = true;
-        Some(s.hwnd)
+        Some(s.popup.hwnd)
     })?;
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -268,120 +264,48 @@ pub fn show_now() -> Option<HWND> {
 /// normal top-level window with a taskbar button (context-menu modes).
 pub fn open(owner: Option<HWND>, kind: Kind, title: &str, heading: &str, ctl: Arc<Control>) {
     close();
+    let window = popup::Kind { class: w!("KibotosProgress"), proc, width: 480, height: 198 };
+    let Some(p) = Popup::new(owner.unwrap_or_default(), &window, title) else { return };
+    let s = |v| p.px(v);
+    let (cw, bw) = (p.inner_width, s(100));
+    let line = |text, style, y| p.add(popup::LABEL, text, style, (s(14), y, cw - s(28), s(20)), 0);
+    line(heading, popup::SS_PATHELLIPSIS, s(12));
+    const PBS_SMOOTH: u32 = 0x01;
+    let bar = p.add(PROGRESS_CLASSW, "", PBS_SMOOTH, (s(14), s(40), cw - s(28), s(18)), 0);
+    let detail = line(t::PROGRESS_PREPARING, popup::SS_ENDELLIPSIS, s(68));
+    let times = line("", popup::SS_ENDELLIPSIS, s(90));
+    let pause = p.add(popup::BUTTON, t::PAUSE, popup::TAB, (cw - 2 * bw - s(22), s(122), bw, s(28)), ID_PAUSE);
+    let button = p.add(popup::BUTTON, t::CANCEL, popup::TAB, (cw - bw - s(14), s(122), bw, s(28)), IDCANCEL.0);
     unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("KibotosProgress");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: crate::app_icon(false),
-            hIconSm: crate::app_icon(true),
-            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as _),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-
-        let dpi = match owner {
-            Some(o) => GetDpiForWindow(o).max(96),
-            None => GetDpiForSystem().max(96),
-        };
-        let s = |v| scale(v, dpi);
-        let (w, h) = (s(480), s(198));
-        let mut r = RECT::default();
-        let have_owner = owner.is_some_and(|o| GetWindowRect(o, &mut r).is_ok());
-        if !have_owner {
-            r = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
-        }
-        let (x, y) = (r.left + (r.right - r.left - w) / 2, r.top + (r.bottom - r.top - h) / 2);
-        let ex = if owner.is_some() { WS_EX_DLGMODALFRAME } else { WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW };
-        let Ok(hwnd) = CreateWindowExW(
-            ex | WS_EX_CONTROLPARENT,
-            class,
-            &HSTRING::from(title),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            x,
-            y,
-            w,
-            h,
-            owner,
-            None,
-            Some(hinst.into()),
-            None,
-        ) else {
-            return;
-        };
-
-        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, dpi);
-        let font = CreateFontIndirectW(&ncm.lfMessageFont);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let cw = rc.right;
-        let mk = |class: PCWSTR, text: &str, style: u32, x, y, w, h, id: i32| {
-            let c = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class,
-                &HSTRING::from(text),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                x,
-                y,
-                w,
-                h,
-                Some(hwnd),
-                Some(HMENU(id as _)),
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap_or_default();
-            SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            c
-        };
-        const SS_ENDELLIPSIS: u32 = 0x4000;
-        const SS_PATHELLIPSIS: u32 = 0x8000;
-        const PBS_SMOOTH: u32 = 0x01;
-        mk(w!("STATIC"), heading, SS_PATHELLIPSIS, s(14), s(12), cw - s(28), s(20), 0);
-        let bar = mk(PROGRESS_CLASSW, "", PBS_SMOOTH, s(14), s(40), cw - s(28), s(18), 0);
-        let detail = mk(w!("STATIC"), t::PROGRESS_PREPARING, SS_ENDELLIPSIS, s(14), s(68), cw - s(28), s(20), 0);
-        let times = mk(w!("STATIC"), "", SS_ENDELLIPSIS, s(14), s(90), cw - s(28), s(20), 0);
-        let bw = s(100);
-        let pause = mk(w!("BUTTON"), t::PAUSE, WS_TABSTOP.0, cw - 2 * bw - s(22), s(122), bw, s(28), ID_PAUSE);
-        let button = mk(w!("BUTTON"), t::CANCEL, WS_TABSTOP.0, cw - bw - s(14), s(122), bw, s(28), IDCANCEL.0);
         SendMessageW(bar, PBM_SETRANGE32, Some(WPARAM(0)), Some(LPARAM(1000)));
-        SetTimer(Some(hwnd), TIMER, 100, None);
-
-        CURRENT.with(|c| {
-            *c.borrow_mut() = Some(State {
-                hwnd,
-                bar,
-                detail,
-                times,
-                button,
-                pause,
-                font,
-                ctl,
-                kind,
-                title: title.to_owned(),
-                started: Instant::now(),
-                shown: false,
-                cancelling: false,
-                paused_total: Duration::ZERO,
-                paused_at: None,
-            })
-        });
+        SetTimer(Some(p.hwnd), TIMER, 100, None);
     }
+    CURRENT.with(|c| {
+        *c.borrow_mut() = Some(State {
+            popup: p,
+            bar,
+            detail,
+            times,
+            button,
+            pause,
+            ctl,
+            kind,
+            title: title.to_owned(),
+            started: Instant::now(),
+            shown: false,
+            cancelling: false,
+            paused_total: Duration::ZERO,
+            paused_at: None,
+        })
+    });
 }
 
 /// Closes the progress window, if any.
 pub fn close() {
     if let Some(s) = CURRENT.with(|c| c.borrow_mut().take()) {
         unsafe {
-            let _ = KillTimer(Some(s.hwnd), TIMER);
-            let _ = ShutdownBlockReasonDestroy(s.hwnd);
-            let _ = DestroyWindow(s.hwnd);
-            let _ = DeleteObject(HGDIOBJ(s.font.0));
+            let _ = KillTimer(Some(s.popup.hwnd), TIMER);
+            let _ = ShutdownBlockReasonDestroy(s.popup.hwnd);
         }
     }
 }

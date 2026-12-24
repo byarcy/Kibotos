@@ -5,16 +5,12 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use kibotos_core::{Conflict, ExtractReport, Timestamp};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HFONT, HGDIOBJ};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_INFORMATION_ICON, TDF_SIZE_TO_CONTENT, TDF_VERIFICATION_FLAG_CHECKED, TD_WARNING_ICON,
     TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TaskDialogIndirect,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
@@ -22,12 +18,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
+use crate::popup::{self, Popup};
 use crate::strings::{self, t};
 use crate::{format, wide};
-
-pub(crate) fn scale(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
-}
 
 // ------------------------------------------------------------ folder
 
@@ -96,135 +89,22 @@ extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-pub(crate) fn message_font(dpi: u32) -> HFONT {
-    unsafe {
-        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS.0,
-            ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
-            0,
-            dpi,
-        );
-        CreateFontIndirectW(&ncm.lfMessageFont)
-    }
-}
-
-/// Centers a window of size (w, h) over `owner` (or the screen).
-pub(crate) fn centered(owner: HWND, w: i32, h: i32) -> (i32, i32) {
-    let mut r = RECT::default();
-    unsafe {
-        if owner.is_invalid() || GetWindowRect(owner, &mut r).is_err() {
-            r = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
-        }
-    }
-    (r.left + (r.right - r.left - w) / 2, r.top + (r.bottom - r.top - h) / 2)
-}
-
 /// Asks for a password. Returns `None` if the user cancels.
 pub fn ask_password(owner: HWND, archive_name: &str, wrong: bool) -> Option<String> {
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("KibotosPrompt");
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(prompt_proc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as _),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc); // fails harmlessly if already registered
+    const ID_EDIT: i32 = 100;
+    let kind = popup::Kind { class: w!("KibotosPrompt"), proc: prompt_proc, width: 420, height: 170 };
+    let p = Popup::new(owner, &kind, t::PASSWORD_TITLE)?;
+    let s = |v| p.px(v);
+    let (cw, bw) = (p.inner_width, s(90));
+    p.add(popup::LABEL, &strings::password_prompt(archive_name, wrong), 0, (s(12), s(10), cw - s(24), s(36)), 0);
+    let style = popup::ES_PASSWORD | popup::ES_AUTOHSCROLL | popup::TAB;
+    let edit = p.add(popup::EDIT, "", style, (s(12), s(50), cw - s(24), s(24)), ID_EDIT);
+    p.add(popup::BUTTON, t::OK, popup::BS_DEFPUSHBUTTON | popup::TAB, (cw - 2 * bw - s(20), s(88), bw, s(28)), IDOK_);
+    p.add(popup::BUTTON, t::CANCEL, popup::TAB, (cw - bw - s(12), s(88), bw, s(28)), IDCANCEL_);
 
-        let dpi = if owner.is_invalid() { 96 } else { GetDpiForWindow(owner).max(96) };
-        let s = |v| scale(v, dpi);
-        let (w, h) = (s(420), s(170));
-        let (x, y) = centered(owner, w, h);
-        let dlg = CreateWindowExW(
-            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
-            class,
-            &HSTRING::from(t::PASSWORD_TITLE),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            x,
-            y,
-            w,
-            h,
-            Some(owner),
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?;
-        let font = message_font(dpi);
-        let mut rc = RECT::default();
-        let _ = GetClientRect(dlg, &mut rc);
-        let cw = rc.right;
-        let mk = |class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, x, y, w, h, id: i32| {
-            let hw = CreateWindowExW(
-                ex,
-                class,
-                &HSTRING::from(text),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                x,
-                y,
-                w,
-                h,
-                Some(dlg),
-                Some(HMENU(id as _)),
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap_or_default();
-            SendMessageW(hw, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            hw
-        };
-        let prompt = strings::password_prompt(archive_name, wrong);
-        mk(w!("STATIC"), &prompt, 0, WINDOW_EX_STYLE(0), s(12), s(10), cw - s(24), s(36), 0);
-        const ES_PASSWORD: u32 = 0x20;
-        const ES_AUTOHSCROLL: u32 = 0x80;
-        let edit = mk(
-            w!("EDIT"),
-            "",
-            ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP.0,
-            WS_EX_CLIENTEDGE,
-            s(12),
-            s(50),
-            cw - s(24),
-            s(24),
-            100,
-        );
-        const BS_DEFPUSHBUTTON: u32 = 1;
-        let bw = s(90);
-        mk(w!("BUTTON"), t::OK, BS_DEFPUSHBUTTON | WS_TABSTOP.0, WINDOW_EX_STYLE(0), cw - 2 * bw - s(20), s(88), bw, s(28), IDOK_);
-        mk(w!("BUTTON"), t::CANCEL, WS_TABSTOP.0, WINDOW_EX_STYLE(0), cw - bw - s(12), s(88), bw, s(28), IDCANCEL_);
-
-        PROMPT.with(|p| *p.borrow_mut() = Prompt { edit, ..Default::default() });
-        if !owner.is_invalid() {
-            let _ = EnableWindow(owner, false);
-        }
-        let _ = ShowWindow(dlg, SW_SHOW);
-        let _ = SetFocus(Some(edit));
-
-        let mut msg = MSG::default();
-        while !PROMPT.with(|p| p.borrow().done) {
-            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            // Tab, Enter (default button) and Esc (IDCANCEL) like a dialog.
-            if !IsDialogMessageW(dlg, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        if !owner.is_invalid() {
-            let _ = EnableWindow(owner, true);
-        }
-        let _ = DestroyWindow(dlg);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-        PROMPT.with(|p| p.borrow_mut().result.take())
-    }
+    PROMPT.with(|state| *state.borrow_mut() = Prompt { edit, ..Default::default() });
+    p.run_modal(edit, || PROMPT.with(|state| state.borrow().done));
+    PROMPT.with(|state| state.borrow_mut().result.take())
 }
 
 // --------------------------------------------------------- conflicts

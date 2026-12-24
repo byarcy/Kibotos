@@ -57,14 +57,18 @@ fn pack(item: &Item, level: Option<u32>, ctl: &Control) -> io::Result<Packed> {
     Ok(Packed { method: STORED, crc: crc.sum(), size, data: raw })
 }
 
-/// Compresses a batch of items on `threads` threads; results in item order
-/// (`None` for folders).
-fn pack_batch(items: &[Item], level: Option<u32>, threads: usize, ctl: &Control) -> Vec<Option<io::Result<Packed>>> {
-    let results: Vec<Mutex<Option<io::Result<Packed>>>> = items.iter().map(|_| Mutex::new(None)).collect();
+/// Packs the files of a batch on several threads. Folders give `None`.
+fn pack_batch<T: Send>(
+    items: &[Item],
+    threads: usize,
+    ctl: &Control,
+    pack: impl Fn(&Item) -> io::Result<T> + Sync,
+) -> Vec<Option<io::Result<T>>> {
+    let results: Vec<Mutex<Option<io::Result<T>>>> = items.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
-    let work = items.iter().filter(|i| !i.dir).count();
+    let files = items.iter().filter(|i| !i.dir).count();
     std::thread::scope(|s| {
-        for _ in 0..threads.min(work).max(1) {
+        for _ in 0..threads.min(files).max(1) {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -72,12 +76,27 @@ fn pack_batch(items: &[Item], level: Option<u32>, threads: usize, ctl: &Control)
                     if item.dir || ctl.is_cancelled() {
                         continue;
                     }
-                    *results[i].lock().unwrap() = Some(pack(item, level, ctl));
+                    *results[i].lock().unwrap() = Some(pack(item));
                 }
             });
         }
     });
     results.into_iter().map(|m| m.into_inner().unwrap()).collect()
+}
+
+/// The run of folders and small files starting at `start` that is packed
+/// together: where it ends and its size. Empty if a large file comes first.
+fn batch(items: &[Item], start: usize) -> (usize, u64) {
+    let mut end = start;
+    let mut bytes = 0;
+    while let Some(item) = items.get(end) {
+        if !(item.dir || item.size <= SMALL) || end - start >= BATCH_FILES || bytes >= BATCH_BYTES {
+            break;
+        }
+        bytes += item.size;
+        end += 1;
+    }
+    (end, bytes)
 }
 
 struct Record {
@@ -345,7 +364,7 @@ impl<R: io::Read> io::Read for CrcReader<'_, R> {
 
 pub(super) fn write(temp: &Path, items: &[Item], opts: &CreateOptions, ctl: &Control, report: &mut CreateReport) -> Result<()> {
     if let Some(pw) = opts.password.as_deref().filter(|p| !p.is_empty()) {
-        return write_aes(temp, items, opts.level, pw, ctl, report);
+        return write_aes(temp, items, opts, pw, ctl, report);
     }
     let level = deflate_level(opts.level);
     let threads = threads(opts);
@@ -353,27 +372,23 @@ pub(super) fn write(temp: &Path, items: &[Item], opts: &CreateOptions, ctl: &Con
     let mut i = 0;
     while i < items.len() {
         ctl.check()?;
-        let start = i;
-        let mut bytes = 0;
-        while i < items.len() && (items[i].dir || items[i].size <= SMALL) && i - start < BATCH_FILES && bytes < BATCH_BYTES {
-            bytes += items[i].size;
-            i += 1;
-        }
-        if i > start {
-            let batch = &items[start..i];
-            for (item, packed) in batch.iter().zip(pack_batch(batch, level, threads, ctl)) {
+        let (end, bytes) = batch(items, i);
+        if end > i {
+            let run = &items[i..end];
+            i = end;
+            for (item, packed) in run.iter().zip(pack_batch(run, threads, ctl, |item| pack(item, level, ctl))) {
                 ctl.check()?;
                 match packed {
-                    None => z.add_dir(item)?,
+                    None => {
+                        z.add_dir(item)?;
+                        report.dirs += 1;
+                    }
                     Some(Ok(p)) => {
                         z.add_packed(item, p)?;
                         ctl.add_entry();
                         report.files += 1;
                     }
                     Some(Err(e)) => skip(report, &item.path, e, ctl)?,
-                }
-                if item.dir {
-                    report.dirs += 1;
                 }
             }
             report.bytes_in += bytes;
@@ -402,26 +417,71 @@ fn skip(report: &mut CreateReport, path: &Path, e: io::Error, ctl: &Control) -> 
     Ok(())
 }
 
-/// AES-256 encrypted ZIP (WinZip AE-2), written by the `zip` crate.
-fn write_aes(temp: &Path, items: &[Item], level: Level, password: &str, ctl: &Control, report: &mut CreateReport) -> Result<()> {
-    use zip::write::SimpleFileOptions;
+/// How the `zip` crate stores an entry.
+pub(crate) fn entry_options(level: Level, password: Option<&[u8]>, modified: Option<i64>, size: u64) -> zip::write::FileOptions<'_, 'static, ()> {
+    let (y, mo, d, h, mi, s) = crate::time::civil_from_secs(crate::time::utc_to_local(modified.unwrap_or(0)));
+    let when = zip::DateTime::from_date_and_time(y.clamp(1980, 2107) as u16, mo as u8, d as u8, h as u8, mi as u8, s as u8)
+        .unwrap_or_default();
+    let base = zip::write::SimpleFileOptions::default().last_modified_time(when).large_file(size > ZIP64_STREAM);
+    let base = match deflate_level(level) {
+        Some(l) => base.compression_method(zip::CompressionMethod::Deflated).compression_level(Some(i64::from(l))),
+        None => base.compression_method(zip::CompressionMethod::Stored),
+    };
+    match password {
+        Some(pw) => base.with_aes_encryption_bytes(zip::AesMode::Aes256, pw),
+        None => base,
+    }
+}
+
+/// A small file, compressed and encrypted, as a ZIP of its own in memory.
+fn pack_aes(item: &Item, level: Level, password: &[u8], ctl: &Control) -> io::Result<Vec<u8>> {
+    let raw = read_all(item, ctl)?;
+    let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::with_capacity(raw.len() / 2 + 512)));
+    z.start_file(item.name.as_str(), entry_options(level, Some(password), item.modified, item.size))?;
+    z.write_all(&raw)?;
+    Ok(z.finish()?.into_inner())
+}
+
+/// AES-256 encrypted ZIP (WinZip AE-2), written by the `zip` crate. Small
+/// files are packed in parallel, each in a ZIP of its own, and then copied
+/// in order without touching their data; large files are streamed.
+fn write_aes(temp: &Path, items: &[Item], opts: &CreateOptions, password: &str, ctl: &Control, report: &mut CreateReport) -> Result<()> {
     let map = |e: zip::result::ZipError| match e {
         zip::result::ZipError::Io(e) => io_err(e, ctl),
         other => Error::Io(io::Error::other(other.to_string())),
     };
-    let pw_bytes = crate::codepage::zip_password_for_writing(password);
+    let password = crate::codepage::zip_password_for_writing(password);
+    let threads = threads(opts);
     let mut z = zip::ZipWriter::new(BufWriter::with_capacity(1 << 20, File::create(temp)?));
-    for item in items {
+    let mut i = 0;
+    while i < items.len() {
         ctl.check()?;
-        let (y, mo, d, h, mi, s) = crate::time::civil_from_secs(crate::time::utc_to_local(item.modified.unwrap_or(0)));
-        let when = zip::DateTime::from_date_and_time(y.clamp(1980, 2107) as u16, mo as u8, d as u8, h as u8, mi as u8, s as u8)
-            .unwrap_or_default();
-        let base = SimpleFileOptions::default().last_modified_time(when);
-        if item.dir {
-            z.add_directory(format!("{}/", item.name), base).map_err(map)?;
-            report.dirs += 1;
+        let (end, bytes) = batch(items, i);
+        if end > i {
+            let run = &items[i..end];
+            i = end;
+            for (item, packed) in run.iter().zip(pack_batch(run, threads, ctl, |item| pack_aes(item, opts.level, &password, ctl))) {
+                ctl.check()?;
+                match packed {
+                    None => {
+                        let folder = entry_options(opts.level, None, item.modified, 0);
+                        z.add_directory(format!("{}/", item.name), folder).map_err(map)?;
+                        report.dirs += 1;
+                    }
+                    Some(Ok(one)) => {
+                        let mut one = zip::ZipArchive::new(io::Cursor::new(one)).map_err(map)?;
+                        z.raw_copy_file(one.by_index_raw(0).map_err(map)?).map_err(map)?;
+                        ctl.add_entry();
+                        report.files += 1;
+                    }
+                    Some(Err(e)) => skip(report, &item.path, e, ctl)?,
+                }
+            }
+            report.bytes_in += bytes;
             continue;
         }
+        let item = &items[i];
+        i += 1;
         let file = match File::open(&item.path) {
             Ok(f) => f,
             Err(e) => {
@@ -429,13 +489,7 @@ fn write_aes(temp: &Path, items: &[Item], level: Level, password: &str, ctl: &Co
                 continue;
             }
         };
-        let opts = match deflate_level(level) {
-            Some(l) => base.compression_method(zip::CompressionMethod::Deflated).compression_level(Some(i64::from(l))),
-            None => base.compression_method(zip::CompressionMethod::Stored),
-        }
-        .large_file(item.size > ZIP64_STREAM)
-        .with_aes_encryption_bytes(zip::AesMode::Aes256, &pw_bytes);
-        z.start_file(item.name.as_str(), opts).map_err(map)?;
+        z.start_file(item.name.as_str(), entry_options(opts.level, Some(&password), item.modified, item.size)).map_err(map)?;
         io::copy(&mut Counted { inner: io::BufReader::with_capacity(1 << 20, file), ctl }, &mut z).map_err(|e| io_err(e, ctl))?;
         ctl.add_entry();
         report.files += 1;

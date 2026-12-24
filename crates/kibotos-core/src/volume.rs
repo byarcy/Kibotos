@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::bytes::{u16_at, u32_at, u64_at};
 use crate::{Error, Result};
 
 /// Most parts followed, so a folder full of numbered files cannot make
@@ -224,170 +225,193 @@ impl Source {
         Ok(())
     }
 
-    /// Rewrites a spanned ZIP's central directory so its offsets count from
-    /// the start of the first part, and marks it as a single-disk archive.
-    fn patch_zip_span(&mut self) -> Result<()> {
-        let bad = || Error::Corrupt("damaged split ZIP directory".into());
-        let starts: Vec<u64> = self.parts.iter().map(|p| p.start).collect();
-        let last = self.parts.last().ok_or_else(bad)?;
+    /// Reads a spanned ZIP's end records, which close the last part.
+    fn read_zip_end(&self) -> Result<ZipEnd> {
+        let last = self.parts.last().ok_or_else(bad_span)?;
         // End of central directory record: search the last 64 KiB + 22.
         let window = last.len.min(65_557);
         let mut tail = vec![0u8; window as usize];
         self.read_exact_raw(self.len - window, &mut tail)?;
-        let at = (0..tail.len().saturating_sub(21)).rev().find(|&i| tail[i..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
-        let eocd_pos = self.len - window + at as u64;
+        let at = (0..tail.len().saturating_sub(21)).rev().find(|&i| tail[i..].starts_with(b"PK\x05\x06")).ok_or_else(bad_span)?;
         let e = &tail[at..];
-        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
-        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-        let this_disk = u16_at(e, 4) as u64;
-        let mut cd_disk = u16_at(e, 6) as u64;
-        let mut count = u16_at(e, 10) as u64;
-        let mut cd_size = u32_at(e, 12) as u64;
-        let mut cd_off = u32_at(e, 16) as u64;
         let comment_len = (u16_at(e, 20) as usize).min(e.len() - 22);
-        let comment = e[22..22 + comment_len].to_vec();
-        let mut disks = this_disk + 1;
+        let mut end = ZipEnd {
+            disks: u64::from(u16_at(e, 4)) + 1,
+            dir_disk: u64::from(u16_at(e, 6)),
+            count: u64::from(u16_at(e, 10)),
+            dir_size: u64::from(u32_at(e, 12)),
+            dir_offset: u64::from(u32_at(e, 16)),
+            comment: e[22..22 + comment_len].to_vec(),
+        };
         // Zip64 locator just before the record.
-        if eocd_pos >= 20 {
+        let end_pos = self.len - window + at as u64;
+        if end_pos >= 20 {
             let mut loc = [0u8; 20];
-            self.read_exact_raw(eocd_pos - 20, &mut loc)?;
+            self.read_exact_raw(end_pos - 20, &mut loc)?;
             if loc.starts_with(b"PK\x06\x07") {
-                let disk = u32_at(&loc, 4) as usize;
-                let rec = starts.get(disk).ok_or_else(bad)? + u64_at(&loc, 8);
                 let mut z = [0u8; 56];
-                self.read_exact_raw(rec, &mut z)?;
+                self.read_exact_raw(self.joined(u64::from(u32_at(&loc, 4)), u64_at(&loc, 8))?, &mut z)?;
                 if !z.starts_with(b"PK\x06\x06") {
-                    return Err(bad());
+                    return Err(bad_span());
                 }
-                disks = u32_at(&z, 16) as u64 + 1;
-                cd_disk = u32_at(&z, 20) as u64;
-                count = u64_at(&z, 32);
-                cd_size = u64_at(&z, 40);
-                cd_off = u64_at(&z, 48);
+                end.disks = u64::from(u32_at(&z, 16)) + 1;
+                end.dir_disk = u64::from(u32_at(&z, 20));
+                end.count = u64_at(&z, 32);
+                end.dir_size = u64_at(&z, 40);
+                end.dir_offset = u64_at(&z, 48);
             }
         }
-        if disks as usize != self.parts.len() {
+        Ok(end)
+    }
+
+    /// Position in the joined parts of an offset within one of them.
+    fn joined(&self, disk: u64, offset: u64) -> Result<u64> {
+        let part = usize::try_from(disk).ok().and_then(|d| self.parts.get(d)).ok_or_else(bad_span)?;
+        part.start.checked_add(offset).ok_or_else(bad_span)
+    }
+
+    /// Rewrites a spanned ZIP's central directory so its offsets count from
+    /// the start of the first part, and marks it as a single-disk archive.
+    fn patch_zip_span(&mut self) -> Result<()> {
+        let end = self.read_zip_end()?;
+        if end.disks != self.parts.len() as u64 {
             // The record names the number of the last part: some are missing.
-            let missing = (self.parts.len()..disks as usize).next().unwrap_or(1);
+            let missing = if end.disks > self.parts.len() as u64 { self.parts.len() } else { 1 };
             return Err(Error::MissingVolume(format!("z{missing:02}")));
         }
-        if cd_size > MAX_CENTRAL_DIR {
+        if end.dir_size > MAX_CENTRAL_DIR {
             return Err(Error::Unsupported("ZIP directory too large".into()));
         }
-        let cd_start = starts.get(cd_disk as usize).ok_or_else(bad)? + cd_off;
-        let mut cd = vec![0u8; cd_size as usize];
-        self.read_exact_raw(cd_start, &mut cd)?;
+        let start = self.joined(end.dir_disk, end.dir_offset)?;
+        let mut old = vec![0u8; end.dir_size as usize];
+        self.read_exact_raw(start, &mut old)?;
 
-        let mut out = Vec::with_capacity(cd.len() + 1024);
-        let mut p = 0usize;
-        let mut records = 0u64;
-        while records < count {
-            let rec = cd.get(p..p + 46).ok_or_else(bad)?;
-            if !rec.starts_with(b"PK\x01\x02") {
-                return Err(bad());
-            }
-            let (name_len, extra_len, comment_len) = (u16_at(rec, 28) as usize, u16_at(rec, 30) as usize, u16_at(rec, 32) as usize);
-            let total = 46 + name_len + extra_len + comment_len;
-            let full = cd.get(p..p + total).ok_or_else(bad)?;
-            let (comp, uncomp) = (u32_at(full, 20), u32_at(full, 24));
-            let mut disk = u16_at(full, 34) as u64;
-            let mut off = u32_at(full, 42) as u64;
-            // Parse extra fields, reading (and dropping) the Zip64 one.
-            let extra = &full[46 + name_len..46 + name_len + extra_len];
-            let mut kept = Vec::new();
-            let (mut big_uncomp, mut big_comp) = (None, None);
-            let mut x = 0usize;
-            while x + 4 <= extra.len() {
-                let (id, size) = (u16_at(extra, x), u16_at(extra, x + 2) as usize);
-                let data = extra.get(x + 4..x + 4 + size).ok_or_else(bad)?;
-                if id == 1 {
-                    let mut v = data.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()));
-                    if uncomp == u32::MAX {
-                        big_uncomp = v.next();
-                    }
-                    if comp == u32::MAX {
-                        big_comp = v.next();
-                    }
-                    if off == u32::MAX as u64 {
-                        off = v.next().ok_or_else(bad)?;
-                    }
-                    if disk == 0xFFFF {
-                        let rest = &data[data.len().min(data.len() / 8 * 8)..];
-                        disk = rest.get(..4).map(|b| u32_at(b, 0) as u64).unwrap_or(disk);
-                    }
-                } else {
-                    kept.extend_from_slice(&extra[x..x + 4 + size]);
-                }
-                x += 4 + size;
-            }
-            let abs = starts.get(disk as usize).ok_or_else(bad)? + off;
-            let mut zip64 = Vec::new();
-            if let Some(v) = big_uncomp {
-                zip64.extend_from_slice(&v.to_le_bytes());
-            }
-            if let Some(v) = big_comp {
-                zip64.extend_from_slice(&v.to_le_bytes());
-            }
-            let fixed_off = if abs >= u32::MAX as u64 {
-                zip64.extend_from_slice(&abs.to_le_bytes());
-                u32::MAX
-            } else {
-                abs as u32
-            };
-            let mut new_extra = Vec::new();
-            if !zip64.is_empty() {
-                new_extra.extend_from_slice(&1u16.to_le_bytes());
-                new_extra.extend_from_slice(&(zip64.len() as u16).to_le_bytes());
-                new_extra.extend_from_slice(&zip64);
-            }
-            new_extra.extend_from_slice(&kept);
-            let mut head = full[..46].to_vec();
-            head[30..32].copy_from_slice(&(new_extra.len() as u16).to_le_bytes());
-            head[34..36].copy_from_slice(&0u16.to_le_bytes());
-            head[42..46].copy_from_slice(&fixed_off.to_le_bytes());
-            out.extend_from_slice(&head);
-            out.extend_from_slice(&full[46..46 + name_len]);
-            out.extend_from_slice(&new_extra);
-            out.extend_from_slice(&full[46 + name_len + extra_len..]);
-            p += total;
-            records += 1;
+        let mut out = Vec::with_capacity(old.len() + 1024);
+        let mut rest = &old[..];
+        for _ in 0..end.count {
+            let used = rewrite_record(rest, &mut out, |disk, offset| self.joined(disk, offset))?;
+            rest = &rest[used..];
         }
+        write_zip_end(&mut out, end.count, start, &end.comment);
 
-        let new_size = out.len() as u64;
-        let new_off = cd_start;
-        if count >= 0xFFFF || new_size >= u32::MAX as u64 || new_off >= u32::MAX as u64 {
-            let z64_pos = new_off + new_size;
-            out.extend_from_slice(b"PK\x06\x06");
-            out.extend_from_slice(&44u64.to_le_bytes());
-            out.extend_from_slice(&45u16.to_le_bytes());
-            out.extend_from_slice(&45u16.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&count.to_le_bytes());
-            out.extend_from_slice(&count.to_le_bytes());
-            out.extend_from_slice(&new_size.to_le_bytes());
-            out.extend_from_slice(&new_off.to_le_bytes());
-            out.extend_from_slice(b"PK\x06\x07");
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&z64_pos.to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes());
-        }
-        out.extend_from_slice(b"PK\x05\x06");
-        out.extend_from_slice(&[0, 0, 0, 0]);
-        let c16 = count.min(0xFFFF) as u16;
-        out.extend_from_slice(&c16.to_le_bytes());
-        out.extend_from_slice(&c16.to_le_bytes());
-        out.extend_from_slice(&(new_size.min(u32::MAX as u64) as u32).to_le_bytes());
-        out.extend_from_slice(&(new_off.min(u32::MAX as u64) as u32).to_le_bytes());
-        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
-        out.extend_from_slice(&comment);
-
-        self.cut = cd_start;
-        self.len = cd_start + out.len() as u64;
+        self.cut = start;
+        self.len = start + out.len() as u64;
         self.tail = out;
         Ok(())
     }
+}
+
+/// What the end records of a spanned ZIP say.
+struct ZipEnd {
+    disks: u64,
+    /// Part and offset where the central directory starts.
+    dir_disk: u64,
+    dir_offset: u64,
+    dir_size: u64,
+    /// Entries in the central directory.
+    count: u64,
+    comment: Vec<u8>,
+}
+
+fn bad_span() -> Error {
+    Error::Corrupt("damaged split ZIP directory".into())
+}
+
+/// Appends to `out` the central directory record at the start of `rec`, with
+/// the position `joined(part, offset)` gives. Returns the size of `rec`.
+fn rewrite_record(rec: &[u8], out: &mut Vec<u8>, joined: impl Fn(u64, u64) -> Result<u64>) -> Result<usize> {
+    if rec.len() < 46 || !rec.starts_with(b"PK\x01\x02") {
+        return Err(bad_span());
+    }
+    let (name_len, extra_len, comment_len) = (u16_at(rec, 28) as usize, u16_at(rec, 30) as usize, u16_at(rec, 32) as usize);
+    let total = 46 + name_len + extra_len + comment_len;
+    let rec = rec.get(..total).ok_or_else(bad_span)?;
+    let (packed, size) = (u32_at(rec, 20), u32_at(rec, 24));
+    let mut disk = u64::from(u16_at(rec, 34));
+    let mut offset = u64::from(u32_at(rec, 42));
+
+    // Keep every extra field but the Zip64 one, which is written again.
+    let extra = &rec[46 + name_len..46 + name_len + extra_len];
+    let mut kept = Vec::new();
+    let mut zip64 = Vec::new();
+    let mut x = 0usize;
+    while x + 4 <= extra.len() {
+        let (id, len) = (u16_at(extra, x), u16_at(extra, x + 2) as usize);
+        let data = extra.get(x + 4..x + 4 + len).ok_or_else(bad_span)?;
+        x += 4 + len;
+        if id != 1 {
+            kept.extend_from_slice(&extra[x - 4 - len..x]);
+            continue;
+        }
+        // It only holds the values that do not fit in the record.
+        let mut values = data.chunks_exact(8);
+        for field in [size, packed] {
+            if field == u32::MAX {
+                zip64.extend_from_slice(values.next().unwrap_or_default());
+            }
+        }
+        if offset == u64::from(u32::MAX) {
+            offset = u64_at(values.next().ok_or_else(bad_span)?, 0);
+        }
+        if disk == 0xFFFF {
+            disk = data[data.len() / 8 * 8..].get(..4).map_or(disk, |b| u64::from(u32_at(b, 0)));
+        }
+    }
+
+    let at = joined(disk, offset)?;
+    if at >= u64::from(u32::MAX) {
+        zip64.extend_from_slice(&at.to_le_bytes());
+    }
+    let mut new_extra = Vec::with_capacity(4 + zip64.len() + kept.len());
+    if !zip64.is_empty() {
+        new_extra.extend_from_slice(&1u16.to_le_bytes());
+        new_extra.extend_from_slice(&(zip64.len() as u16).to_le_bytes());
+        new_extra.extend_from_slice(&zip64);
+    }
+    new_extra.extend_from_slice(&kept);
+
+    let head = out.len();
+    out.extend_from_slice(&rec[..46]);
+    let new_len = u16::try_from(new_extra.len()).map_err(|_| bad_span())?;
+    out[head + 30..head + 32].copy_from_slice(&new_len.to_le_bytes());
+    out[head + 34..head + 36].copy_from_slice(&0u16.to_le_bytes());
+    out[head + 42..head + 46].copy_from_slice(&u32::try_from(at).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&rec[46..46 + name_len]);
+    out.extend_from_slice(&new_extra);
+    out.extend_from_slice(&rec[46 + name_len + extra_len..]);
+    Ok(total)
+}
+
+/// Closes a central directory of `count` records that starts at `start` in
+/// the archive and is all that `out` holds.
+fn write_zip_end(out: &mut Vec<u8>, count: u64, start: u64, comment: &[u8]) {
+    let size = out.len() as u64;
+    if count >= 0xFFFF || size >= u64::from(u32::MAX) || start >= u64::from(u32::MAX) {
+        out.extend_from_slice(b"PK\x06\x06");
+        out.extend_from_slice(&44u64.to_le_bytes());
+        // Version made by and version needed: 4.5; both disk numbers: 0.
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&start.to_le_bytes());
+        // Its locator.
+        out.extend_from_slice(b"PK\x06\x07");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(start + size).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+    }
+    let count = u16::try_from(count).unwrap_or(u16::MAX);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(size).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(start).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+    out.extend_from_slice(comment);
 }
 
 #[cfg(windows)]

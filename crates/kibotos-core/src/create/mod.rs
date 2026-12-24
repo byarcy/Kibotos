@@ -134,7 +134,8 @@ fn attributes(meta: &std::fs::Metadata) -> u32 {
     }
 }
 
-fn unix_secs(t: io::Result<SystemTime>) -> Option<i64> {
+/// Seconds since 1970, also for dates before it.
+pub(crate) fn unix_secs(t: io::Result<SystemTime>) -> Option<i64> {
     let t = t.ok()?;
     Some(match t.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
@@ -272,8 +273,7 @@ pub(crate) fn threads(opts: &CreateOptions) -> usize {
 
 /// The temporary file the archive is written to before it gets its name.
 pub(crate) fn temp_path(output: &Path) -> PathBuf {
-    let name = output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    output.with_file_name(format!("{name}.kibotos-part"))
+    crate::sink::part_path(output)
 }
 
 /// Creates `output` from `inputs` (files and folders on disk). Items are

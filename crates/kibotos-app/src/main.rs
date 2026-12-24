@@ -14,8 +14,10 @@ mod icons;
 mod install;
 mod integrate;
 mod job;
+mod popup;
 mod progress;
 mod strings;
+mod system;
 mod task;
 mod temp;
 mod timing;
@@ -90,6 +92,7 @@ fn install_panic_hook() {
 }
 
 fn main() {
+    system::restrict_dll_search();
     install_panic_hook();
     timing::mark("main", "");
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();

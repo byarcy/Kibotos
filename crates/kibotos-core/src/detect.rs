@@ -65,7 +65,7 @@ impl Codec {
         Ok(match self {
             Codec::Gzip => Box::new(flate2::read::MultiGzDecoder::new(r)),
             Codec::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(r)),
-            Codec::Xz => Box::new(lzma_rust2::XzReader::new(r, true)),
+            Codec::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(r, true, LZMA_MEM_LIMIT_KB)),
             Codec::Zstd => Box::new(zstd::stream::read::Decoder::new(r)?),
             Codec::Lz4 => Box::new(lz4_flex::frame::FrameDecoder::new(r)),
             Codec::Lzma => Box::new(lzma_rust2::LzmaReader::new_mem_limit(r, LZMA_MEM_LIMIT_KB, None)?),
@@ -75,8 +75,9 @@ impl Codec {
     }
 }
 
-/// Largest dictionary accepted for `.lzma` files (the decoder allocates it).
-const LZMA_MEM_LIMIT_KB: u32 = 1 << 20;
+/// Most memory a `.lzma` or `.xz` decoder may take (1 GiB). The dictionary
+/// size comes from the file and is allocated before reading any data.
+pub(crate) const LZMA_MEM_LIMIT_KB: u32 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
