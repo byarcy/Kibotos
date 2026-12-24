@@ -4,7 +4,7 @@
 //! compressor, so Kibotos never creates RAR archives
 //! (see `licenses/unRAR-license.txt`).
 //!
-//! We drive the low-level API (`unrar_sys`) instead of letting unRAR write
+//! We drive the low-level API instead of letting unRAR write
 //! files itself: data arrives through `UCM_PROCESSDATA` callbacks and goes
 //! through the same pump as every other format, so path validation,
 //! progress, cancellation and size limits apply to RAR too.
@@ -15,18 +15,12 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::ptr;
 
-// The unRAR static library is built and linked by `unrar_sys`. We declare
-// the API ourselves because unRAR's `dll.hpp` uses `#pragma pack(1)` and the
-// `unrar_sys` structs are not packed: every field after the first pointer
-// would be read at the wrong offset (modification time, link type...).
-use unrar_sys as _;
+// The unRAR static library is built and linked by `kibotos-unrar`. The
+// structs below follow its `dll.hpp`, which uses `#pragma pack(1)`.
+use kibotos_unrar as _;
 
 use crate::pump::{Pump, Selection};
 use crate::{ArchiveReader, Control, Entry, EntryId, EntryKind, Error, ExtractSink, Format, Result, Timestamp};
-
-// unRAR uses the registry and CryptoAPI from advapi32.
-#[link(name = "advapi32")]
-unsafe extern "system" {}
 
 #[allow(dead_code)]
 mod ffi {
@@ -53,6 +47,8 @@ mod ffi {
 
     pub const RAR_OM_LIST: c_uint = 0;
     pub const RAR_OM_EXTRACT: c_uint = 1;
+    /// Open the archive even if another program has it open for writing.
+    pub const ROADOF_SHARED: c_uint = 0x02;
     pub const RAR_SKIP: c_int = 0;
     pub const RAR_TEST: c_int = 1;
     pub const RAR_VOL_ASK: isize = 0;
@@ -298,7 +294,7 @@ impl RarBackend {
             flags: 0,
             callback: Some(callback),
             user_data: st as isize,
-            op_flags: 0,
+            op_flags: ffi::ROADOF_SHARED,
             cmt_buf_w: ptr::null_mut(),
             reserved: [0; 25],
         };

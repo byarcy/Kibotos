@@ -1,0 +1,13 @@
+[package]
+name = "kibotos-unrar"
+description = "Builds and links the official unRAR library (RAR extraction only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "vendor/unrar/license.txt"
+publish = false
+links = "unrar"
+
+[build-dependencies]
+cc = "1"

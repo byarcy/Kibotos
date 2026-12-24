@@ -22,6 +22,7 @@ The interface is in Spanish. Menu, button and dialog names in this README are tr
 | `crates/kibotos-core/src/bin/kibotos-cli.rs` | Console tool to list and extract archives with timings. |
 | `crates/kibotos-app` | `kibotos.exe`: native Win32 window with a virtual ListView. UI text lives in `src/strings.rs`. |
 | `crates/kibotos-app/assets` | Icons: `make_icons.ps1` draws the app icon and one icon per file type from `logo-source.png`. |
+| `crates/kibotos-unrar` | The official unRAR source, and how to update it (see its `README.md`). |
 | `licenses/unRAR-license.txt` | License of the unRAR code used to read RAR archives. |
 
 The release build is a single `kibotos.exe` with the C runtime linked statically (see `.cargo/config.toml`), so it needs no Visual C++ Redistributable.
@@ -243,11 +244,12 @@ target/release/kibotos-cli gen-zip test-100k.zip 100000
 
 ## Third-party notices
 
-RAR decompression uses the UnRAR source code by Alexander Roshal, via the
-`unrar_sys` crate. UnRAR source code may be used in any software to handle RAR
-archives without limitations free of charge, but cannot be used to develop
-RAR (WinRAR) compatible archiver and to re-create RAR compression algorithm,
-which is proprietary. See `licenses/unRAR-license.txt` for the full text.
+RAR decompression uses the UnRAR source code by Alexander Roshal (version 7.30,
+with two small changes listed in `crates/kibotos-unrar/README.md`). UnRAR
+source code may be used in any software to handle RAR archives without
+limitations free of charge, but cannot be used to develop RAR (WinRAR)
+compatible archiver and to re-create RAR compression algorithm, which is
+proprietary. See `licenses/unRAR-license.txt` for the full text.
 
 The RAR test archives in `crates/kibotos-core/tests/fixtures` come from the
 `unrar` crate (MIT, see `LICENSE-unrar-rs-MIT.txt` in that folder).
